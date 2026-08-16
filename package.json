@@ -1,0 +1,27 @@
+{
+  "name": "kb-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "企业知识库 Agent — 协议无关的 LLM 适配层 + 手写工具编排 loop",
+  "scripts": {
+    "mock-server": "tsx test/mock-server.ts",
+    "cli": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "cli:mock": "cross-env LLM_BASE_URL=http://127.0.0.1:8787/v1 LLM_API_KEY=test-key LLM_MODEL=mock-model LLM_PROTOCOL=openai-chat tsx src/cli.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.0.3",
+    "dotenv": "^16.4.5",
+    "fflate": "^0.8.3",
+    "mammoth": "^1.12.1",
+    "pdfjs-dist": "^6.2.108"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.10.0",
+    "cross-env": "^7.0.3",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

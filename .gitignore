@@ -1,0 +1,31 @@
+# 依赖
+node_modules/
+
+# 环境变量与密钥（.env.example 是模板，可以提交）
+.env
+.env.local
+.env.*.local
+
+# 运行时数据（知识库 / 会话 SQLite，含用户数据不入库）
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# 查询埋点日志（运行时产生）
+rag_eval/logs/
+
+# 构建产物
+web/.next/
+web/out/
+*.tsbuildinfo
+web/next-env.d.ts
+
+# 测试语料（网上下载的第三方文档，可按 README 重新获取）
+test/corpus/
+
+# 杂项
+.DS_Store
+*.log
+npm-debug.log*
+yarn-debug.log*
+.pnpm-debug.log*

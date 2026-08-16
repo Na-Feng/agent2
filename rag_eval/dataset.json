@@ -1,0 +1,21 @@
+[
+  {
+    "question": "X200 故障代码 E1 怎么处理",
+    "answer": "",
+    "relevant_doc_ids": [
+      "X200 手册"
+    ],
+    "expected_keywords": []
+  },
+  {
+    "answer": "",
+    "relevant_doc_ids": [],
+    "expected_keywords": []
+  },
+  {
+    "question": "X200 故障代码 E1 怎么处理？",
+    "answer": "",
+    "relevant_doc_ids": [],
+    "expected_keywords": []
+  }
+]

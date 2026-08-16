@@ -1,0 +1,218 @@
+[
+  {
+    "name": "Baseline",
+    "metrics": {
+      "recallAt10": 1,
+      "mrr": 0.828125,
+      "accuracy": 0,
+      "details": [
+        {
+          "question": "X200 故障代码 E1 是什么问题？怎么处理？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "X200 的保修期是多久？",
+          "recall": true,
+          "mrrContribution": 0.5,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "年假有多少天？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "出差去一线城市住宿报销标准是多少？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "维修需要多长时间？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "公积金缴纳比例是多少？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "X200 的 Wi-Fi 支持 5GHz 吗？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "请假需要提前多久提交？",
+          "recall": true,
+          "mrrContribution": 0.125,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        }
+      ]
+    },
+    "config": {
+      "useRerank": false,
+      "usePostProcess": false,
+      "withAgent": false
+    },
+    "timestamp": "2026-08-13T11:46:42.649Z"
+  },
+  {
+    "name": "+ Rerank",
+    "metrics": {
+      "recallAt10": 1,
+      "mrr": 1,
+      "accuracy": 0,
+      "details": [
+        {
+          "question": "X200 故障代码 E1 是什么问题？怎么处理？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "X200 的保修期是多久？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "年假有多少天？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "出差去一线城市住宿报销标准是多少？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "维修需要多长时间？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "公积金缴纳比例是多少？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "X200 的 Wi-Fi 支持 5GHz 吗？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "请假需要提前多久提交？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        }
+      ]
+    },
+    "config": {
+      "useRerank": true,
+      "usePostProcess": false,
+      "withAgent": false
+    },
+    "timestamp": "2026-08-13T11:46:42.651Z"
+  },
+  {
+    "name": "+ 后处理",
+    "metrics": {
+      "recallAt10": 1,
+      "mrr": 1,
+      "accuracy": 0,
+      "details": [
+        {
+          "question": "X200 故障代码 E1 是什么问题？怎么处理？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "X200 的保修期是多久？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "年假有多少天？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "出差去一线城市住宿报销标准是多少？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "维修需要多长时间？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "公积金缴纳比例是多少？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "X200 的 Wi-Fi 支持 5GHz 吗？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        },
+        {
+          "question": "请假需要提前多久提交？",
+          "recall": true,
+          "mrrContribution": 1,
+          "keywordsCovered": [],
+          "keywordsMissing": []
+        }
+      ]
+    },
+    "config": {
+      "useRerank": true,
+      "usePostProcess": true,
+      "withAgent": false
+    },
+    "timestamp": "2026-08-13T11:46:42.651Z"
+  }
+]
