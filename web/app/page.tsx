@@ -7,7 +7,6 @@ import {
   Layout,
   message,
   Popconfirm,
-  Progress,
   Tooltip,
   Spin,
 } from 'antd';
@@ -57,8 +56,8 @@ export default function ChatPage() {
 
   const [messageApi, contextHolder] = message.useMessage();
   const abortRef = useRef<AbortController | null>(null);
-  // 上下文窗口用量（SSE context_usage 事件实时更新）
-  const [ctxUsage, setCtxUsage] = useState<{ usedTokens: number; contextWindow: number; status: string } | null>(null);
+  // 上下文窗口用量（SSE context_usage 事件实时更新；removedCount 记录最近一次压缩并跨事件保留）
+  const [ctxUsage, setCtxUsage] = useState<{ usedTokens: number; contextWindow: number; status: 'ok' | 'compress' | 'reject'; removedCount?: number } | null>(null);
 
   // 加载会话列表（支持重置与分页追加）
   const loadSessions = useCallback(
@@ -251,7 +250,7 @@ export default function ChatPage() {
               | { type: 'tool_start'; name: string; arguments: string }
               | { type: 'tool_end'; name: string; result: string; ok: boolean }
               | { type: 'citations'; citations: Citation[] }
-              | { type: 'context_usage'; usedTokens: number; contextWindow: number; status: string; compacted?: boolean }
+              | { type: 'context_usage'; usedTokens: number; contextWindow: number; status: 'ok' | 'compress' | 'reject'; compacted?: boolean; removedCount?: number }
               | { type: 'complete'; queryId: string }
               | { type: 'session'; sessionId: string }
               | { type: 'error'; message: string };
@@ -282,7 +281,12 @@ export default function ChatPage() {
                 return copy;
               });
             } else if (data.type === 'context_usage') {
-              setCtxUsage({ usedTokens: data.usedTokens, contextWindow: data.contextWindow, status: data.status });
+              setCtxUsage((prev) => ({
+                usedTokens: data.usedTokens,
+                contextWindow: data.contextWindow,
+                status: data.status,
+                removedCount: data.compacted ? data.removedCount : prev?.removedCount,
+              }));
               if (data.compacted) {
                 messageApi.info(`上下文接近上限，已压缩早期对话以继续`);
               }
@@ -641,36 +645,6 @@ export default function ChatPage() {
 
           {/* Bottom Floating Input Box */}
           <div style={{ padding: '12px 20px 16px', background: 'transparent' }}>
-            {/* 上下文窗口用量指示器（SSE context_usage 实时更新） */}
-            {ctxUsage && (
-              <div
-                style={{
-                  maxWidth: 840,
-                  width: '100%',
-                  margin: '0 auto 6px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  fontSize: 12,
-                  color: '#71717a',
-                  padding: '0 4px',
-                }}
-              >
-                <Tooltip title={`上下文窗口用量：${ctxUsage.usedTokens} / ${ctxUsage.contextWindow} tokens。超过 80% 会自动压缩早期对话，超过 95% 建议新开会话。`}>
-                  <Progress
-                    percent={Math.min(100, Math.round((ctxUsage.usedTokens / Math.max(1, ctxUsage.contextWindow)) * 100))}
-                    size="small"
-                    showInfo={false}
-                    strokeColor={ctxUsage.status === 'ok' ? '#52c41a' : ctxUsage.status === 'compress' ? '#faad14' : '#ff4d4f'}
-                    style={{ width: 90, margin: 0 }}
-                  />
-                  <span>
-                    上下文 {(ctxUsage.usedTokens / 1000).toFixed(1)}k / {(ctxUsage.contextWindow / 1000).toFixed(0)}k
-                    {ctxUsage.status === 'compress' ? '（已压缩）' : ctxUsage.status === 'reject' ? '（接近上限，建议新开会话）' : ''}
-                  </span>
-                </Tooltip>
-              </div>
-            )}
             <ChatInput
               value={input}
               onChange={setInput}
@@ -679,6 +653,7 @@ export default function ChatPage() {
               loading={loading}
               mode={mode}
               onModeChange={setMode}
+              ctxUsage={ctxUsage}
             />
           </div>
         </Layout>

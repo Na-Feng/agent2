@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useRef, useEffect } from 'react';
-import { Tooltip } from 'antd';
+import { Tooltip, Popover, Progress } from 'antd';
 import {
   ArrowUpOutlined,
   StopFilled,
@@ -9,6 +9,14 @@ import {
   CompassOutlined,
   CloseCircleFilled,
 } from '@ant-design/icons';
+
+export interface ContextUsageInfo {
+  usedTokens: number;
+  contextWindow: number;
+  status: 'ok' | 'compress' | 'reject';
+  /** 最近一次压缩移除的消息数（发生过压缩才有） */
+  removedCount?: number;
+}
 
 interface ChatInputProps {
   value: string;
@@ -19,6 +27,66 @@ interface ChatInputProps {
   mode: 'fast' | 'deep';
   onModeChange: (mode: 'fast' | 'deep') => void;
   disabled?: boolean;
+  /** 上下文窗口用量（null 时不显示） */
+  ctxUsage?: ContextUsageInfo | null;
+}
+
+/** 环形上下文用量指示器：嵌入输入框工具栏，悬停浮窗显示明细 */
+function ContextRing({ usage }: { usage: ContextUsageInfo }) {
+  const percent = Math.min(100, Math.round((usage.usedTokens / Math.max(1, usage.contextWindow)) * 100));
+  const color = usage.status === 'ok' ? '#52c41a' : usage.status === 'compress' ? '#faad14' : '#ff4d4f';
+  const statusText =
+    usage.status === 'ok'
+      ? '状态正常，可直接继续对话'
+      : usage.status === 'compress'
+        ? '已接近上限，早期对话已自动压缩为摘要'
+        : '接近上限，建议新建会话';
+  return (
+    <Popover
+      trigger="hover"
+      placement="topRight"
+      styles={{ content: { width: 250, padding: '10px 12px' } }}
+      content={
+        <div style={{ fontSize: 12, color: '#18181b' }}>
+          <div style={{ fontWeight: 600, marginBottom: 6 }}>上下文窗口占用</div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+            <span style={{ color: '#71717a' }}>已用 / 总量</span>
+            <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+              {usage.usedTokens.toLocaleString()} / {usage.contextWindow.toLocaleString()} tokens
+            </span>
+          </div>
+          <Progress
+            percent={percent}
+            size="small"
+            strokeColor={color}
+            style={{ margin: '0 0 6px' }}
+          />
+          <div style={{ color: '#71717a', marginBottom: 2 }}>状态：{statusText}</div>
+          {usage.removedCount ? (
+            <div style={{ color: '#71717a' }}>最近一次压缩移除了 {usage.removedCount} 条早期消息</div>
+          ) : null}
+          <div style={{ color: '#a1a1aa', marginTop: 6, fontSize: 11 }}>
+            超过 80% 自动压缩早期对话；超过 95% 拒绝并建议新开会话
+          </div>
+        </div>
+      }
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{ display: 'flex', alignItems: 'center', padding: '0 2px', cursor: 'default' }}
+      >
+        <Progress
+          type="circle"
+          percent={percent}
+          size={26}
+          strokeWidth={11}
+          strokeColor={color}
+          trailColor="#f4f4f5"
+          format={() => null}
+        />
+      </div>
+    </Popover>
+  );
 }
 
 export function ChatInput({
@@ -30,6 +98,7 @@ export function ChatInput({
   mode,
   onModeChange,
   disabled,
+  ctxUsage,
 }: ChatInputProps) {
   const [isFocused, setIsFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -183,8 +252,9 @@ export function ChatInput({
             )}
           </div>
 
-          {/* Right Actions / Send or Stop Button */}
+          {/* Right Actions / Context Ring + Send or Stop Button */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {ctxUsage && <ContextRing usage={ctxUsage} />}
             {loading ? (
               <Tooltip title="停止生成">
                 <button
