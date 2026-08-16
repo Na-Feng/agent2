@@ -468,13 +468,22 @@ export function createAgent(config: AgentConfig) {
 
     // 0. 规则快速短路：铁定日常（1+1/你好）→ 直接答，零成本（不检索不裁决）
     if (!history?.length && isGeneralQuestion(userInput)) {
+      // 短路路径也上报用量（估算直答 prompt），保证前端任何回答都能看到上下文指示
+      const contextWindow = opts.contextWindow ?? Number(process.env.LLM_CONTEXT_WINDOW ?? 32_000);
+      const used = estimateTokens(systemPrompt) + estimateTokens(userInput);
+      onEvent({ type: 'context_usage', usedTokens: used, contextWindow, status: 'ok' });
       await generateDirectAnswer(userInput, provider, model, maxTokens, onEvent);
       onEvent({ type: 'complete', queryId });
       return;
     }
 
     try {
-      // 1. 并行检索（不等分类，立即开始）
+      // 1. 并行检索（不等分类，立即开始）；先上报一次初始用量（检索结果进入 prompt 前的基线）
+      {
+        const contextWindow = opts.contextWindow ?? Number(process.env.LLM_CONTEXT_WINDOW ?? 32_000);
+        const used = estimateTokens(systemPrompt) + estimateTokens(userInput) + estimateMessagesTokens(history ?? []);
+        onEvent({ type: 'context_usage', usedTokens: used, contextWindow, status: 'ok' });
+      }
       const searchQuery = buildSearchQuery(userInput, history);
       const rawInput = userInput.trim();
       // 追问被拼接时双路检索：拼接 query 偏向上文主题，原始追问偏当前意图，
