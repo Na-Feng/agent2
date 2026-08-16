@@ -156,7 +156,7 @@ export function CitationDrawer({ citation, open, onClose }: CitationDrawerProps)
           <Progress
             percent={scorePercent}
             strokeColor="#09090b"
-            trailColor="#e4e4e7"
+            railColor="#e4e4e7"
             showInfo={false}
           />
         </div>

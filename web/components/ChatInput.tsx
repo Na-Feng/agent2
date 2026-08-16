@@ -81,7 +81,7 @@ function ContextRing({ usage }: { usage: ContextUsageInfo }) {
           size={26}
           strokeWidth={11}
           strokeColor={color}
-          trailColor="#f4f4f5"
+          railColor="#f4f4f5"
           format={() => null}
         />
       </div>
