@@ -105,8 +105,8 @@ export function createLoggingAgent(config: LoggingAgentConfig): LoggingAgent {
       await agent.fastRag(input, {
         ...opts,
         // 包一层 retrieve：直接拿检索结果落日志（不依赖事件解析）；双路检索时累积去重
-        retrieve: async (q) => {
-          const rs = await opts.retrieve(q);
+        retrieve: async (q, prefetch) => {
+          const rs = await opts.retrieve(q, prefetch);
           const mapped = rs.map((r) => ({ docId: r.docId ?? r.title ?? '', title: r.title ?? '', score: r.score ?? 0 }));
           const seen = new Set(retrieved.map((r) => `${r.docId}|${r.title}`));
           for (const r of mapped) {

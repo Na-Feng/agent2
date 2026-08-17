@@ -46,6 +46,8 @@ export interface ChatOptions {
   tools?: ToolDefinition[];
   temperature?: number;
   maxTokens?: number;
+  /** 可选请求取消信号（Router 超时/客户端中断时使用） */
+  signal?: AbortSignal;
 }
 
 /** 非流式响应 */

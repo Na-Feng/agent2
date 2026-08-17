@@ -69,6 +69,7 @@ npm run cli            # 连真实网关；npm run cli:mock 连本地 mock serve
 
 **问答与 Agent**
 - fast/deep 双模式：fast 预检索+模型裁决+常识短路（零检索直答）；deep 多轮工具循环（检索/fetch_url）
+- 可选意图 Router：在低延迟预算内合并意图判断与多轮 Query 改写；高置信通用问题跳过向量/Rerank，超时或解析失败保守查库（`INTENT_ROUTER_ENABLED=true` 开启）
 - 多轮对话：会话历史回放、追问指代消解（按需拼接上文的启发式）、双路检索（拼接 query + 原始追问并集）
 - SSE 流式：逐字输出 / 工具轨迹 / 结构化引用 / 上下文用量事件
 - 上下文压缩：窗口 80% 自动摘要早期对话、95% 拒绝、溢出强压重试；工具配对不腰斩
@@ -96,7 +97,7 @@ npm run cli            # 连真实网关；npm run cli:mock 连本地 mock serve
 - 会话持久化：SQLite 双表、toolCalls 轮次落库、system_prompt 快照
 
 **测试与验证**
-- 离线冒烟 9 套（切分/语境增强/上下文用量/fastRag 白名单/构建结果/空PDF/检索改写等，无需外部 API）
+- 离线冒烟 9 套（含 Router 路由降级与 BM25 预热复用；无需外部 API）
 - 集成测试：索引端到端（真实 embedding）、fast/deep 真实链路、真实网络语料评测（Hit@5 100%、MRR 1.0、拒答 2/2）
 - 真实语料实测结论：52 页信通院 PDF / kubeadm / ES6 文档检索全部命中；中文纯文本 BM25 修复后双路召回正常
 
@@ -170,6 +171,8 @@ npx tsx test/smoke-chunking.ts          # 切分逻辑（表格/兜底/清洗）
 npx tsx test/smoke-contextual.ts        # 语境增强（假 provider）
 npx tsx test/smoke-context-usage.ts     # 上下文用量事件
 npx tsx test/smoke-fastrag-options.ts   # fast 模式白名单/落日志
+npx tsx test/smoke-agent-routing.ts     # Router 改写/绕过/超时降级/检索异常
+npx tsx test/smoke-hybrid-prefetch.ts   # BM25 预热与混合检索复用
 npx tsx test/smoke-search-query.ts      # 追问检索改写
 npx tsx test/smoke-empty-pdf.ts         # 空文本 PDF 拦截
 npx tsx test/smoke-build-result.ts      # agent 结果重建

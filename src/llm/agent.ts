@@ -18,11 +18,12 @@ import type { ToolRegistry } from '../tools/registry';
 import type { EvidenceValidator, CitationVerdict, Verdict } from '../validation/evidence';
 import { randomUUID } from 'node:crypto';
 import type { CompactionEngine } from './compaction';
-import type { Router, Intent } from './router';
+import type { Router, RouterDecision } from './router';
 import { withAgentTimeout, FailureTracker } from './constraints';
 import { withToolTimeout, RepeatDetector } from './guard';
 import { estimateTokens } from '../search/tokens';
 import { estimateMessagesTokens } from './compaction';
+import { hasStrongKnowledgeSignal } from './intent-signals';
 
 export interface AgentConfig {
   provider: ChatProvider;
@@ -472,38 +473,133 @@ export function createAgent(config: AgentConfig) {
       const contextWindow = opts.contextWindow ?? Number(process.env.LLM_CONTEXT_WINDOW ?? 32_000);
       const used = estimateTokens(systemPrompt) + estimateTokens(userInput);
       onEvent({ type: 'context_usage', usedTokens: used, contextWindow, status: 'ok' });
-      await generateDirectAnswer(userInput, provider, model, maxTokens, onEvent);
+      await generateDirectAnswer(userInput, provider, model, maxTokens, onEvent, history);
       onEvent({ type: 'complete', queryId });
       return;
     }
 
     try {
-      // 1. 并行检索（不等分类，立即开始）；先上报一次初始用量（检索结果进入 prompt 前的基线）
+      // 1. Router 与低成本预热并行。Router 只负责优化路径，失败时保守查库。
       {
         const contextWindow = opts.contextWindow ?? Number(process.env.LLM_CONTEXT_WINDOW ?? 32_000);
         const used = estimateTokens(systemPrompt) + estimateTokens(userInput) + estimateMessagesTokens(history ?? []);
         onEvent({ type: 'context_usage', usedTokens: used, contextWindow, status: 'ok' });
       }
-      const searchQuery = buildSearchQuery(userInput, history);
+      const heuristicQuery = buildSearchQuery(userInput, history);
       const rawInput = userInput.trim();
+      if (opts.router) {
+        onEvent({
+          type: 'tool_start',
+          name: 'router',
+          arguments: JSON.stringify({ query: rawInput, history: Boolean(history?.length) }),
+          callId: 'router',
+        });
+      }
+      const routerPromise = opts.router
+        ? resolveRouterDecision(opts.router, userInput, history, opts.routerTimeoutMs)
+        : Promise.resolve<RouterDecision | undefined>(undefined);
+      const prefetchPromise = opts.router && opts.prefetch
+        ? Promise.resolve().then(() => opts.prefetch!(heuristicQuery)).catch((err: unknown) => {
+            console.warn(`[fastrag] BM25 预热失败: ${err instanceof Error ? err.message : String(err)}`);
+            return undefined;
+          })
+        : Promise.resolve<unknown>(undefined);
+      const [decision, prefetched] = await Promise.all([routerPromise, prefetchPromise]);
+
+      if (opts.router && decision) {
+        onEvent({
+          type: 'tool_end',
+          name: 'router',
+          result: JSON.stringify(decision),
+          ok: !decision.fallback,
+        });
+      }
+
+      const routeQuery = decision?.query?.trim() || heuristicQuery;
+      const generalThreshold = opts.generalRouteThreshold ?? 0.85;
+      const canBypassKnowledge = Boolean(
+        decision &&
+        !decision.fallback &&
+        decision.intent === 'general' &&
+        (decision.confidence ?? 0) >= generalThreshold &&
+        !hasStrongKnowledgeSignal(userInput),
+      );
+
+      if (canBypassKnowledge) {
+        await generateDirectAnswer(userInput, provider, model, maxTokens, onEvent, history);
+        onEvent({ type: 'complete', queryId });
+        return;
+      }
+
+      // 明确的实时问题不需要先查询企业知识库，交给裁决模型使用 fetch_url。
+      const skipKnowledgeSearch = Boolean(
+        decision &&
+        !decision.fallback &&
+        (decision.intent === 'realtime' || isRealtimeFollowup(userInput, history, decision.intent)),
+      );
       // 追问被拼接时双路检索：拼接 query 偏向上文主题，原始追问偏当前意图，
       // 单用任一路都可能漏召回（实测："迟到→那远程办公的呢"拼接路漏掉《远程办公制度》，原始追问恰好命中）
-      const dual = searchQuery !== rawInput;
-      onEvent({
-        type: 'tool_start',
-        name: 'search_knowledge',
-        arguments: JSON.stringify(dual ? { queries: [searchQuery, rawInput], top_k: topK } : { query: searchQuery, top_k: topK }),
-        callId: 'fastrag',
-      });
+      const dual = routeQuery !== rawInput;
       let results: Awaited<ReturnType<FastRagOptions['retrieve']>>;
-      if (dual) {
-        const [byCtx, byRaw] = await Promise.all([opts.retrieve(searchQuery), opts.retrieve(rawInput)]);
-        results = mergeRetrievals(byCtx, byRaw, topK);
+      let retrievalError: string | undefined;
+      if (skipKnowledgeSearch) {
+        results = [];
       } else {
-        results = await opts.retrieve(searchQuery);
+        onEvent({
+          type: 'tool_start',
+          name: 'search_knowledge',
+          arguments: JSON.stringify(dual ? { queries: [routeQuery, rawInput], top_k: topK } : { query: routeQuery, top_k: topK }),
+          callId: 'fastrag',
+        });
+        const queries = dual ? [routeQuery, rawInput] : [routeQuery];
+        const settled = await Promise.allSettled(queries.map((query) => {
+          const hint = query === heuristicQuery ? prefetched : undefined;
+          return opts.retrieve(query, hint);
+        }));
+        const successful = settled
+          .filter((item): item is PromiseFulfilledResult<Awaited<ReturnType<FastRagOptions['retrieve']>>> => item.status === 'fulfilled')
+          .map((item) => item.value);
+        const errors = settled
+          .filter((item): item is PromiseRejectedResult => item.status === 'rejected')
+          .map((item) => item.reason instanceof Error ? item.reason.message : String(item.reason));
+        if (successful.length) {
+          results = dual ? mergeRetrievals(successful[0] ?? [], successful[1] ?? [], topK) : successful[0];
+          if (errors.length) retrievalError = `部分检索失败：${errors.join('；')}`;
+        } else {
+          results = [];
+          retrievalError = errors.join('；') || '知识库检索失败';
+        }
       }
       const maxScore = results.length ? Math.max(...results.map((r) => r.score ?? 0)) : 0;
-      onEvent({ type: 'tool_end', name: 'search_knowledge', result: JSON.stringify({ total: results.length, maxScore, dual }), ok: true });
+      const weakThreshold = opts.weakRetrievalThreshold ?? Math.min(0.1, threshold / 2);
+      const hasKbResults = results.length > 0 && maxScore > threshold;
+      const hasWeakKbResults = !hasKbResults && results.length > 0 && maxScore > weakThreshold;
+      const retrievalStatus = retrievalError
+        ? (results.length ? 'partial_error' : 'error')
+        : hasKbResults ? 'hit' : hasWeakKbResults ? 'weak' : skipKnowledgeSearch ? 'skipped' : 'no_hit';
+      if (!skipKnowledgeSearch) {
+        onEvent({
+          type: 'tool_end',
+          name: 'search_knowledge',
+          result: JSON.stringify({ total: results.length, maxScore, dual, status: retrievalStatus, error: retrievalError }),
+          ok: !retrievalError,
+        });
+      }
+
+      // 检索服务不可用时不允许退化成通用模型回答。
+      if (retrievalError && !results.length) {
+        onEvent({ type: 'text_delta', delta: '知识库检索暂时不可用，请稍后重试。' });
+        onEvent({ type: 'complete', queryId });
+        return;
+      }
+
+      // 明确的企业问题没有证据时硬拒答，避免把“无命中”交给模型自由发挥。
+      if (!retrievalError && !skipKnowledgeSearch && !hasKbResults && !hasWeakKbResults &&
+        (decision?.intent === 'kb' || hasStrongKnowledgeSignal(userInput))) {
+        onEvent({ type: 'text_delta', delta: '知识库中未找到相关信息。' });
+        onEvent({ type: 'complete', queryId });
+        return;
+      }
 
       // 2. 组装 prompt：历史 + 检索结果（若有）+ 问题 → 模型裁决
       const historyText = history
@@ -511,20 +607,36 @@ export function createAgent(config: AgentConfig) {
         .map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${(m.content ?? '').slice(0, 200)}`)
         .join('\n') ?? '';
 
-      const hasKbResults = results.length > 0 && maxScore > threshold;
-      const contextText = hasKbResults
+      const includeEvidenceContext = hasKbResults || hasWeakKbResults;
+      const contextText = includeEvidenceContext
         ? results.map((r, i) => `[${i + 1}] ${r.content}`).join('\n\n')
         : '';
+      const routeText = decision && !decision.fallback ? `【路由判断】${decision.intent}` : '【路由判断】不确定（按保守策略处理）';
+      const statusText = retrievalError
+        ? `【知识库状态】${retrievalStatus}。检索服务部分不可用，不要把未验证的企业事实当作答案。`
+        : hasKbResults
+          ? '【知识库状态】已找到达到门槛的候选内容。'
+          : hasWeakKbResults
+            ? '【知识库状态】只有弱相关候选内容。只能回答其中明确支持的事实；如果不足，请说明限制并请求澄清。'
+            : skipKnowledgeSearch
+              ? '【知识库状态】本轮未执行知识库检索，请按实时工具规则处理。'
+              : '【知识库状态】没有找到达到相关度门槛的内容。';
+      const routingPolicyText = !decision
+        ? 'Router 未启用时，若问题明确属于常识或闲聊可以直接回答；涉及企业事实仍必须拒答或查库。'
+        : decision.fallback
+          ? 'Router 未能可靠判断；没有证据时必须拒答或请求澄清，不要自由补写企业事实。'
+          : '只有路由明确且高置信为 general 时，才允许不查库直接回答；其他无证据情况必须拒答或请求澄清。';
 
       const judgePrompt = `${systemPrompt}
 
-${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${hasKbResults ? `【检索到的知识库内容】\n${contextText}\n\n` : ''}【用户问题】\n${userInput}
+${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${statusText}\n\n${includeEvidenceContext ? `【检索到的知识库内容】\n${contextText}\n\n` : ''}【用户问题】\n${userInput}
 
 请根据上述信息回答：
 - 如果【检索到的知识库内容】能回答 → 基于它回答，并标注引用 [n]。
 - 如果需要实时信息（如天气）→ 调用 fetch_url 工具抓取（如 https://wttr.in/城市?lang=zh&format=j1）。
-- 如果是常识/闲聊 → 直接回答。
-- 如果知识库查不到且不需要实时 → 明确说"知识库中未找到相关信息"，不要编造。`;
+- ${routingPolicyText}
+- 如果知识库查不到且不需要实时 → 明确说"知识库中未找到相关信息"，不要编造。
+- 如果知识库检索失败 → 明确说明暂时无法查询，不要用通用常识补写企业事实。`;
 
       // 3. 带工具循环的模型裁决（模型可调 fetch_url / 用检索结果）
       //    最多 2 轮工具：每轮都保留工具（避免模型把调用写成文本），第 2 轮注入"最后机会"约束
@@ -755,13 +867,21 @@ export function buildRunResultFromEvents(
  */
 export interface FastRagOptions {
   /** 预检索函数：返回带编号的片段（调用方提供，如 HybridSearch） */
-  retrieve: (query: string) => Promise<{ content: string; docId?: string; title?: string; sectionPath?: string[] | null; score?: number }[]>;
+  retrieve: (query: string, prefetch?: unknown) => Promise<{ content: string; docId?: string; title?: string; sectionPath?: string[] | null; score?: number }[]>;
+  /** 可选的低成本预热（例如 BM25）；必须在 Router 等待期间完成，失败不得阻断主检索 */
+  prefetch?: (query: string) => Promise<unknown>;
   /** 检索片段数 */
   topK?: number;
   /** Router 分类器（可选）：判断是否需要查库 */
   router?: Router;
+  /** Router 最长等待时间；超时保守进入知识库，默认 500ms */
+  routerTimeoutMs?: number;
+  /** 通用问题绕过知识库的最低置信度，默认 0.85 */
+  generalRouteThreshold?: number;
   /** 检索兜底阈值：Router 判 false 后，检索最高分 > 阈值 → 仍走知识库 */
   retrievalThreshold?: number; // 默认 0.2
+  /** 弱相关候选的最低分；低于该值视为无命中，默认 min(0.1, retrievalThreshold/2) */
+  weakRetrievalThreshold?: number;
   /**
    * 裁决循环中允许模型调用的工具名白名单（可选）。
    * fast 模式的检索是预检索完成的，若再放行 search_knowledge，
@@ -859,6 +979,56 @@ ${userInput}
   }
 }
 
+async function resolveRouterDecision(
+  router: Router,
+  question: string,
+  history: ChatMessage[] | undefined,
+  timeoutMs: number | undefined,
+): Promise<RouterDecision> {
+  try {
+    const request = router.decide
+      ? router.decide(question, history)
+      : router.classify(question, history).then((intent) => ({
+          intent,
+          query: buildSearchQuery(question, history),
+          // 旧 Router 没有校准置信度，不允许它绕过检索。
+          confidence: 0,
+        }));
+    return await promiseWithTimeout(request, timeoutMs ?? 500);
+  } catch (err) {
+    console.warn(`[fastrag] Router 失败，保守查库: ${err instanceof Error ? err.message : String(err)}`);
+    return {
+      intent: 'unknown',
+      query: buildSearchQuery(question, history),
+      confidence: 0,
+      fallback: true,
+    };
+  }
+}
+
+function isRealtimeFollowup(question: string, history: ChatMessage[] | undefined, intent: RouterDecision['intent']): boolean {
+  if (intent !== 'followup' || !history?.length) return false;
+  const historyText = history.map((m) => m.content ?? '').join('\n');
+  // 仅将天气/新闻等明显实时会话的短补充（如“我在天津”）交给实时工具。
+  return /天气|气温|新闻|股价|汇率|降雨|台风/.test(historyText) &&
+    /^(我在|我住|我家在|我是)[^\s，。]{1,15}$/.test(question.trim());
+}
+
+async function promiseWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Router 超时（${timeoutMs}ms）`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * 构建检索 query：轻量指代消解（启发式，不调 LLM 保延迟）。
  *
@@ -940,12 +1110,19 @@ async function generateDirectAnswer(
   model: string,
   maxTokens: number | undefined,
   onEvent: (ev: AgentStreamEvent) => void,
+  history?: ChatMessage[],
 ): Promise<void> {
   // 无检索的轻量 prompt：正常对话（带当前日期时间，模型才能答"今天几号"）
   const now = new Date();
   const dateStr = now.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
   const timeStr = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-  const directPrompt = `你是一个友善的企业知识库助手。今天是 ${dateStr}，现在是 ${timeStr}。用户问了常识或闲聊问题，请正常回答（不需要检索知识库）。\n用户：${userInput}`;
+  const historyText = history?.length
+    ? history
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${(m.content ?? '').slice(0, 200)}`)
+      .join('\n')
+    : '';
+  const directPrompt = `你是一个友善的企业知识库助手。今天是 ${dateStr}，现在是 ${timeStr}。用户问了常识或闲聊问题，请正常回答（不需要检索知识库）。${historyText ? `\n【对话历史】\n${historyText}` : ''}\n用户：${userInput}`;
   try {
     for await (const ev of provider.chatStream({
       model,

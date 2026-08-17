@@ -18,6 +18,8 @@ dotenv.config({ path: path.join(process.cwd(), '..', '.env') });
 
 import { createLoggingAgent } from '@backend/llm/agent-logging';
 import { createProvider } from '@backend/llm/provider';
+import { createRouter } from '@backend/llm/router';
+import { isRealtimeQuestion } from '@backend/llm/intent-signals';
 import { createCompactionEngine } from '@backend/llm/compaction';
 import { ToolRegistry } from '@backend/tools/registry';
 import { createSearchKnowledgeTool } from '@backend/tools/search-knowledge';
@@ -25,7 +27,7 @@ import { createFetchUrlTool } from '@backend/tools/fetch-url';
 import { SQLiteStore } from '@backend/search/sqlite-store';
 import { createModelScopeEmbedder } from '@backend/search/embedder';
 import { createSiliconFlowReranker } from '@backend/search/reranker';
-import { HybridSearch } from '@backend/search/search';
+import { HybridSearch, type HybridSearchPrefetch } from '@backend/search/search';
 import { EvidenceValidator } from '@backend/validation/evidence';
 import { SessionStore } from '@backend/session/session-store';
 import type { ChatMessage } from '@backend/llm/types';
@@ -35,6 +37,7 @@ export const runtime = 'nodejs';
 // 惰性单例：避免每次请求重建（embedding 缓存/连接复用）
 let agent: ReturnType<typeof createLoggingAgent> | null = null;
 let search: HybridSearch | null = null;
+let intentRouter: ReturnType<typeof createRouter> | null = null;
 let sessionStore: SessionStore | null = null;
 
 function getSessionStore(): SessionStore {
@@ -62,6 +65,30 @@ function getSearch(): HybridSearch {
   const reranker = createSiliconFlowReranker({ apiKey: process.env.SILICONFLOW_API_KEY ?? '' });
   search = new HybridSearch(store, (t) => embedder.embed([t]).then((v) => v[0]), reranker);
   return search;
+}
+
+function getIntentRouter(): ReturnType<typeof createRouter> | undefined {
+  if (process.env.INTENT_ROUTER_ENABLED !== 'true') return undefined;
+  if (intentRouter) return intentRouter;
+  const baseUrl = process.env.INTENT_ROUTER_BASE_URL ?? process.env.LLM_BASE_URL ?? '';
+  const apiKey = process.env.INTENT_ROUTER_API_KEY ?? process.env.LLM_API_KEY ?? '';
+  const model = process.env.INTENT_ROUTER_MODEL ?? process.env.ROUTER_MODEL ?? '';
+  if (!baseUrl || !model) return undefined;
+  const routerProvider = createProvider({ baseUrl, apiKey, protocol: 'openai-chat' });
+  intentRouter = createRouter({
+    provider: routerProvider,
+    model,
+    timeoutMs: Number(process.env.INTENT_ROUTER_TIMEOUT_MS ?? 500),
+  });
+  return intentRouter;
+}
+
+function isHybridSearchPrefetch(value: unknown): value is HybridSearchPrefetch {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<HybridSearchPrefetch>;
+  return typeof candidate.query === 'string' &&
+    typeof candidate.ftsTopK === 'number' &&
+    Array.isArray(candidate.results);
 }
 
 function getAgent() {
@@ -154,13 +181,21 @@ export async function POST(req: NextRequest) {
       };
       try {
         // 实时信息问题（天气/新闻/股价）→ 走 deep 模式（模型可调 fetch_url 抓数据）
-        const needsRealtime = /天气|气温|新闻|股价|汇率|实时|今天.*度|温度/.test(question);
+        const needsRealtime = isRealtimeQuestion(question);
         if (useFast && !needsRealtime) {
           // 混合模式：预检索 + 模型裁决（快且不乱答），带历史上下文；fastRagWithLog 保证 fast 流量也落日志
           const search = getSearch();
           await fastRagWithLog(question.trim(), {
-            retrieve: async (q) => {
-              const results = await search.search({ query: q, topK: 5 });
+            router: getIntentRouter(),
+            routerTimeoutMs: Number(process.env.INTENT_ROUTER_TIMEOUT_MS ?? 500),
+            generalRouteThreshold: Number(process.env.INTENT_ROUTER_GENERAL_THRESHOLD ?? 0.85),
+            prefetch: async (q) => search.prefetchBm25({ query: q, topK: 5 }),
+            retrieve: async (q, prefetch) => {
+              const results = await search.search({
+                query: q,
+                topK: 5,
+                bm25Prefetch: isHybridSearchPrefetch(prefetch) ? prefetch : undefined,
+              });
               return results.map((r) => ({ content: r.content, docId: r.docId, title: r.title, sectionPath: r.sectionPath, score: r.score }));
             },
             retrievalThreshold: 0.2, // rerank 分：间接相关的问题常见 0.2~0.3，0.3 太激进会误判"无知识库内容"而拒答

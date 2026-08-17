@@ -158,7 +158,7 @@ export function createOpenAIChatProvider(config: ProviderConfig): ChatProvider {
 
   /** 非流式 */
   async function chat(options: ChatOptions): Promise<ChatResult> {
-    const resp = await request(buildBody(options, false));
+    const resp = await request(buildBody(options, false), options.signal);
     const data = (await resp.json()) as {
       choices?: { message?: OpenAIResponseMessage; finish_reason?: string }[];
       usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -188,7 +188,7 @@ export function createOpenAIChatProvider(config: ProviderConfig): ChatProvider {
   /** 流式：SSE 解析，归一化为统一事件流 */
   async function* chatStream(options: ChatOptions): AsyncIterable<StreamEvent> {
     const controller = new AbortController();
-    const resp = await request(buildBody(options, true), controller.signal);
+    const resp = await request(buildBody(options, true), options.signal ?? controller.signal);
 
     if (!resp.body) throw new Error('[openai-chat] 流式响应缺少 body');
 

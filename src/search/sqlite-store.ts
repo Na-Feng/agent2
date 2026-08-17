@@ -28,6 +28,13 @@ export interface ChunkRecord {
   embedding: Float32Array;
 }
 
+/** BM25 预热只需要的轻量元数据，不读取 embedding BLOB。 */
+export interface ChunkMetadata {
+  id: string;
+  knowledgeBase: string;
+  sectionPath: string[] | null;
+}
+
 export interface DocRecord {
   id: string;
   title: string;
@@ -253,6 +260,21 @@ export class SQLiteStore {
     return rows.map(mapChunk);
   }
 
+  /** 全部 chunk 的过滤元数据（BM25 预热用，避免读取所有向量）。 */
+  getAllChunkMetadata(): ChunkMetadata[] {
+    const rows = this.db
+      .prepare(
+        `SELECT c.id, c.section_path, d.knowledge_base
+         FROM chunks c JOIN documents d ON d.id = c.doc_id`,
+      )
+      .all() as { id: string; section_path: string | null; knowledge_base: string }[];
+    return rows.map((row) => ({
+      id: row.id,
+      knowledgeBase: row.knowledge_base,
+      sectionPath: parseSectionPath(row.section_path),
+    }));
+  }
+
   countChunks(): number {
     const row = this.db.prepare('SELECT COUNT(*) as n FROM chunks').get() as { n: number };
     return row.n;
@@ -365,25 +387,27 @@ function mapDoc(row: DocRecordRow): DocRecord {
 }
 
 function mapChunk(row: ChunkRow): ChunkRecord {
-  let sectionPath: string[] | null = null;
-  if (row.section_path) {
-    try {
-      const parsed = JSON.parse(row.section_path);
-      if (Array.isArray(parsed)) sectionPath = parsed;
-    } catch {
-      /* 损坏的 JSON，忽略 */
-    }
-  }
   return {
     id: row.id,
     docId: row.doc_id,
     title: row.title ?? '',
     knowledgeBase: row.knowledge_base ?? '',
     section: row.section,
-    sectionPath,
+    sectionPath: parseSectionPath(row.section_path),
     page: row.page,
     chunkIndex: row.chunk_index,
     content: row.content,
     embedding: fromBlob(row.embedding),
   };
+}
+
+function parseSectionPath(raw: string | null): string[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    /* 损坏的 JSON，忽略 */
+    return null;
+  }
 }
