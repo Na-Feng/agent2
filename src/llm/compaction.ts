@@ -124,9 +124,9 @@ export interface CompactionEngine {
   /** 当前用量估算（token） */
   estimateUsage(messages: ChatMessage[]): number;
   /** 检查是否需要压缩，需要则压缩 */
-  maybeCompress(messages: ChatMessage[]): Promise<CompactionResult>;
+  maybeCompress(messages: ChatMessage[], signal?: AbortSignal): Promise<CompactionResult>;
   /** 强制压缩（溢出恢复用） */
-  forceCompress(messages: ChatMessage[]): Promise<CompactionResult>;
+  forceCompress(messages: ChatMessage[], signal?: AbortSignal): Promise<CompactionResult>;
   /** 检查窗口状态：ok（正常）/ compress（需压缩）/ reject（超限拒绝） */
   checkWindow(messages: ChatMessage[]): { status: 'ok' | 'compress' | 'reject'; usedTokens: number };
 }
@@ -153,7 +153,10 @@ export function createCompactionEngine(config: CompactionConfig = {}): Compactio
     return { status: 'ok', usedTokens: used };
   }
 
-  async function summarize(msgs: ChatMessage[]): Promise<string> {
+  async function summarize(msgs: ChatMessage[], signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('上下文压缩已取消');
+    }
     if (!provider) {
       // 无 provider：用简单截断代替（不理想但可用）
       const text = msgs.map((m) => `${m.role}: ${m.content ?? ''}`).join('\n');
@@ -167,17 +170,21 @@ export function createCompactionEngine(config: CompactionConfig = {}): Compactio
         { role: 'user', content: SUMMARIZE_PROMPT(content) },
       ],
       maxTokens: 200,
+      signal,
     });
     return result.message.content ?? '[摘要失败]';
   }
 
-  async function compress(messages: ChatMessage[]): Promise<CompactionResult> {
+  async function compress(messages: ChatMessage[], signal?: AbortSignal): Promise<CompactionResult> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('上下文压缩已取消');
+    }
     const range = findCompressRange(messages, retainTokens);
     if (!range) {
       return { messages, compacted: false, removedCount: 0 };
     }
     const toCompress = messages.slice(range.start, range.end);
-    const summary = await summarize(toCompress);
+    const summary = await summarize(toCompress, signal);
     // 重组：system + [summary user] + 尾部保留
     const kept = [messages[0], { role: 'user' as const, content: `[对话摘要] ${summary}` }, ...messages.slice(range.end)];
     return {
@@ -188,10 +195,10 @@ export function createCompactionEngine(config: CompactionConfig = {}): Compactio
     };
   }
 
-  async function maybeCompress(messages: ChatMessage[]): Promise<CompactionResult> {
+  async function maybeCompress(messages: ChatMessage[], signal?: AbortSignal): Promise<CompactionResult> {
     const total = estimateMessagesTokens(messages);
     if (total > threshold) {
-      return compress(messages);
+      return compress(messages, signal);
     }
     return { messages, compacted: false, removedCount: 0 };
   }

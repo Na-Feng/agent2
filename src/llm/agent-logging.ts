@@ -12,7 +12,7 @@
 
 import type { AgentConfig, AgentRunResult, AgentStreamEvent } from './agent';
 import { createAgent, buildRunResultFromEvents, type Agent, type FastRagOptions } from './agent';
-import { QueryLogger } from '../logging/query-log';
+import { QueryLogger, type ModelRoundTiming, type QueryTiming, type ToolTiming } from '../logging/query-log';
 import type { ChatMessage } from './types';
 
 export interface LoggingAgentConfig extends AgentConfig {
@@ -26,26 +26,121 @@ export interface LoggingAgent {
   /** agent 的 system prompt（含动态日期，供会话快照） */
   agentSystemPrompt?: string;
   /** 回答 + 落日志（非流式，向后兼容） */
-  runWithLog(input: string): Promise<AgentRunResult>;
+  runWithLog(input: string, signal?: AbortSignal): Promise<AgentRunResult>;
   /** 真流式：逐步 emit 事件 + 落日志 */
-  runWithLogStream(input: string, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[]): Promise<AgentRunResult>;
+  runWithLogStream(input: string, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[], signal?: AbortSignal): Promise<AgentRunResult>;
   /** fastRag 流式 + 落日志（fast 模式入口用，保证 fast 流量也进 queries.ndjson） */
-  fastRagWithLog(input: string, opts: FastRagOptions, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[]): Promise<void>;
+  fastRagWithLog(input: string, opts: FastRagOptions, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[], signal?: AbortSignal): Promise<void>;
   /** 用户行为更新 */
   updateFeedback(queryId: string, update: { clicked?: string; feedback?: 'up' | 'down' }): Promise<void>;
+}
+
+/** 只在日志层消费的观测事件，不把内部耗时细节推给前端。 */
+function isTimingEvent(ev: AgentStreamEvent): boolean {
+  return ev.type === 'model_start' || ev.type === 'model_first_byte' || ev.type === 'model_end';
+}
+
+class TimingCollector {
+  private readonly timing: QueryTiming = { model_rounds: [], tools: [] };
+  private readonly modelRounds = new Map<number, ModelRoundTiming>();
+  private readonly pendingTools = new Map<string, ToolTiming[]>();
+
+  constructor(private readonly startedAt: number) {}
+
+  consume(ev: AgentStreamEvent): void {
+    const now = Date.now() - this.startedAt;
+    if (ev.type === 'model_start') {
+      const round: ModelRoundTiming = {
+        round: ev.round,
+        started_ms: now,
+        tool_call_count: 0,
+      };
+      this.modelRounds.set(ev.round, round);
+      return;
+    }
+    if (ev.type === 'model_first_byte') {
+      const round = this.modelRounds.get(ev.round) ?? {
+        round: ev.round,
+        started_ms: Math.max(0, now - ev.elapsedMs),
+        tool_call_count: 0,
+      };
+      round.first_byte_ms = round.started_ms + ev.elapsedMs;
+      this.modelRounds.set(ev.round, round);
+      this.timing.model_first_byte_ms = this.timing.model_first_byte_ms === undefined
+        ? round.first_byte_ms
+        : Math.min(this.timing.model_first_byte_ms, round.first_byte_ms);
+      return;
+    }
+    if (ev.type === 'model_end') {
+      const round = this.modelRounds.get(ev.round) ?? {
+        round: ev.round,
+        started_ms: Math.max(0, now - ev.elapsedMs),
+        tool_call_count: 0,
+      };
+      round.ended_ms = round.started_ms + ev.elapsedMs;
+      round.elapsed_ms = ev.elapsedMs;
+      round.tool_call_count = ev.toolCallCount;
+      if (ev.firstByteMs !== undefined) {
+        round.first_byte_ms ??= round.started_ms + ev.firstByteMs;
+        this.timing.model_first_byte_ms = this.timing.model_first_byte_ms === undefined
+          ? round.first_byte_ms
+          : Math.min(this.timing.model_first_byte_ms, round.first_byte_ms);
+      }
+      if (ev.finishReason) round.finish_reason = ev.finishReason;
+      this.modelRounds.set(ev.round, round);
+      return;
+    }
+    if (ev.type === 'tool_start') {
+      const tool: ToolTiming = {
+        name: ev.name,
+        ...(ev.callId ? { call_id: ev.callId } : {}),
+        started_ms: now,
+      };
+      this.timing.tools.push(tool);
+      const key = ev.callId ? `id:${ev.callId}` : `name:${ev.name}`;
+      const queue = this.pendingTools.get(key) ?? [];
+      queue.push(tool);
+      this.pendingTools.set(key, queue);
+      return;
+    }
+    if (ev.type === 'tool_end') {
+      const key = ev.callId ? `id:${ev.callId}` : `name:${ev.name}`;
+      const queue = this.pendingTools.get(key);
+      const tool = queue?.shift();
+      const target = tool ?? {
+        name: ev.name,
+        ...(ev.callId ? { call_id: ev.callId } : {}),
+        started_ms: Math.max(0, now - (ev.elapsedMs ?? 0)),
+      };
+      target.ended_ms = target.started_ms + (ev.elapsedMs ?? Math.max(0, now - target.started_ms));
+      target.elapsed_ms = ev.elapsedMs ?? Math.max(0, target.ended_ms - target.started_ms);
+      target.ok = ev.ok;
+      if (!tool) this.timing.tools.push(target);
+    }
+  }
+
+  snapshot(): QueryTiming {
+    this.timing.model_rounds = [...this.modelRounds.values()].sort((a, b) => a.round - b.round);
+    return {
+      ...(this.timing.model_first_byte_ms !== undefined ? { model_first_byte_ms: this.timing.model_first_byte_ms } : {}),
+      model_rounds: this.timing.model_rounds,
+      tools: this.timing.tools,
+    };
+  }
 }
 
 export function createLoggingAgent(config: LoggingAgentConfig): LoggingAgent {
   const agent = createAgent(config);
   const logger = new QueryLogger({ filePath: config.logFilePath });
 
-  async function runWithLog(input: string): Promise<AgentRunResult> {
-    return runWithLogStream(input, () => {});
+  async function runWithLog(input: string, signal?: AbortSignal): Promise<AgentRunResult> {
+    return runWithLogStream(input, () => {}, undefined, signal);
   }
 
-  async function runWithLogStream(input: string, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[]): Promise<AgentRunResult> {
+  async function runWithLogStream(input: string, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[], signal?: AbortSignal): Promise<AgentRunResult> {
     const started = Date.now();
     const queryId = `q_${Math.random().toString(36).slice(2, 8)}`;
+    const timing = new TimingCollector(started);
     // 从事件流收集：回答文本、检索结果、citations、全部事件（重建结果用）
     let text = '';
     const retrieved: { docId: string; title: string; score: number }[] = [];
@@ -56,6 +151,8 @@ export function createLoggingAgent(config: LoggingAgentConfig): LoggingAgent {
     try {
       await agent.runStream(input, (ev) => {
         events.push(ev);
+        timing.consume(ev);
+        if (isTimingEvent(ev)) return;
         if (ev.type === 'text_delta') text += ev.delta;
         else if (ev.type === 'tool_end' && ev.name === 'search_knowledge' && ev.ok) {
           // 从工具结果提取检索的文档
@@ -71,7 +168,7 @@ export function createLoggingAgent(config: LoggingAgentConfig): LoggingAgent {
           citations = ev.citations;
         }
         onEvent(ev);
-      }, history);
+      }, history, signal);
     } catch (err) {
       runError = err; // 先落日志再抛给调用方
     } finally {
@@ -83,6 +180,7 @@ export function createLoggingAgent(config: LoggingAgentConfig): LoggingAgent {
           citations: citations ?? [],
           verdicts: [],
           took_ms: Date.now() - started,
+          timing: timing.snapshot(),
           error: runError instanceof Error ? runError.message : runError ? String(runError) : undefined,
         },
         queryId,
@@ -93,9 +191,10 @@ export function createLoggingAgent(config: LoggingAgentConfig): LoggingAgent {
     return buildRunResultFromEvents(input, events, queryId);
   }
 
-  async function fastRagWithLog(input: string, opts: FastRagOptions, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[]): Promise<void> {
+  async function fastRagWithLog(input: string, opts: FastRagOptions, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[], signal?: AbortSignal): Promise<void> {
     const started = Date.now();
     const queryId = `q_${Math.random().toString(36).slice(2, 8)}`;
+    const timing = new TimingCollector(started);
     let text = '';
     let citations: AgentRunResult['citations'] = [];
     let retrieved: { docId: string; title: string; score: number }[] = [];
@@ -116,10 +215,12 @@ export function createLoggingAgent(config: LoggingAgentConfig): LoggingAgent {
           return rs;
         },
       }, (ev) => {
+        timing.consume(ev);
+        if (isTimingEvent(ev)) return;
         if (ev.type === 'text_delta') text += ev.delta;
         else if (ev.type === 'citations') citations = ev.citations;
         onEvent(ev);
-      }, history);
+      }, history, signal);
     } catch (err) {
       runError = err;
     } finally {
@@ -131,6 +232,7 @@ export function createLoggingAgent(config: LoggingAgentConfig): LoggingAgent {
           citations: citations ?? [],
           verdicts: [],
           took_ms: Date.now() - started,
+          timing: timing.snapshot(),
           error: runError instanceof Error ? runError.message : runError ? String(runError) : undefined,
         },
         queryId,

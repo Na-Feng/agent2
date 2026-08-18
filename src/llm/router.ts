@@ -23,9 +23,9 @@ export interface RouterDecision {
 
 export interface Router {
   /** 判断用户问题意图（可带历史上下文） */
-  classify(question: string, history?: ChatMessage[]): Promise<Intent>;
+  classify(question: string, history?: ChatMessage[], signal?: AbortSignal): Promise<Intent>;
   /** 一次调用同时完成意图判断与 Query 改写 */
-  decide?(question: string, history?: ChatMessage[]): Promise<RouterDecision>;
+  decide?(question: string, history?: ChatMessage[], signal?: AbortSignal): Promise<RouterDecision>;
 }
 
 export interface RouterConfig {
@@ -90,7 +90,7 @@ export function createRouter(config: RouterConfig): Router {
   const { provider, model } = config;
   const timeoutMs = config.timeoutMs ?? 500;
 
-  async function decide(question: string, history?: ChatMessage[]): Promise<RouterDecision> {
+  async function decide(question: string, history?: ChatMessage[], parentSignal?: AbortSignal): Promise<RouterDecision> {
     try {
       let userContent = question;
       if (history?.length) {
@@ -102,6 +102,12 @@ export function createRouter(config: RouterConfig): Router {
       }
 
       const controller = new AbortController();
+      const onParentAbort = () => controller.abort(parentSignal?.reason);
+      if (parentSignal?.aborted) {
+        onParentAbort();
+      } else {
+        parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+      }
       let result;
       try {
         result = await withTimeout(provider.chat({
@@ -117,6 +123,8 @@ export function createRouter(config: RouterConfig): Router {
       } catch (err) {
         controller.abort();
         throw err;
+      } finally {
+        parentSignal?.removeEventListener('abort', onParentAbort);
       }
       const parsed = parseRouterJson(result.message.content ?? '');
       const rawIntent = normalizeIntent(parsed.intent);
@@ -137,8 +145,8 @@ export function createRouter(config: RouterConfig): Router {
     }
   }
 
-  async function classify(question: string, history?: ChatMessage[]): Promise<Intent> {
-    const decision = await decide(question, history);
+  async function classify(question: string, history?: ChatMessage[], signal?: AbortSignal): Promise<Intent> {
+    const decision = await decide(question, history, signal);
     return decision.fallback ? 'kb' : decision.intent;
   }
 

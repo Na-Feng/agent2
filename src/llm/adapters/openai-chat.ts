@@ -195,10 +195,14 @@ export function createOpenAIChatProvider(config: ProviderConfig): ChatProvider {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
+    let firstByteNotified = false;
 
     // tool_calls 增量按 index 累积
     const toolAccum: Map<number, { id: string; name: string; arguments: string }> =
       new Map();
+    // 一些兼容网关会发送多个带 finish_reason 的收尾 chunk。
+    // 累积的 tool call 只能在整个响应中发出一次，否则同一个工具会被执行多次。
+    let toolCallsEmitted = false;
     let hasAnyContent = false; // 是否有文本输出（EMPTY_RESPONSE 检测）
 
     try {
@@ -215,6 +219,11 @@ export function createOpenAIChatProvider(config: ProviderConfig): ChatProvider {
           if (!trimmed.startsWith('data:')) continue;
           const payload = trimmed.slice(5).trim();
           if (!payload || payload === '[DONE]') continue;
+
+          if (!firstByteNotified) {
+            firstByteNotified = true;
+            options.onFirstByte?.();
+          }
 
           let json: unknown;
           try {
@@ -245,12 +254,14 @@ export function createOpenAIChatProvider(config: ProviderConfig): ChatProvider {
 
           // tool_calls 增量：OpenAI 流式会把 id/name/arguments 分片下发
           // 防护：闭合后的迟到 delta 忽略（防拼接错乱）；finish 时丢弃未闭合（arguments 不完整）
-          for (const tc of delta?.tool_calls ?? []) {
-            const acc = toolAccum.get(tc.index) ?? { id: '', name: '', arguments: '' };
-            if (tc.id) acc.id = tc.id;
-            if (tc.function?.name) acc.name += tc.function.name;
-            if (tc.function?.arguments) acc.arguments += tc.function.arguments;
-            toolAccum.set(tc.index, acc);
+          if (!toolCallsEmitted) {
+            for (const tc of delta?.tool_calls ?? []) {
+              const acc = toolAccum.get(tc.index) ?? { id: '', name: '', arguments: '' };
+              if (tc.id) acc.id = tc.id;
+              if (tc.function?.name) acc.name += tc.function.name;
+              if (tc.function?.arguments) acc.arguments += tc.function.arguments;
+              toolAccum.set(tc.index, acc);
+            }
           }
 
           const finish = chunk.choices?.[0]?.finish_reason;
@@ -260,26 +271,30 @@ export function createOpenAIChatProvider(config: ProviderConfig): ChatProvider {
             if (!knownReasons.includes(finish)) {
               yield { type: 'error', message: `UNKNOWN_FINISH: 模型返回未知结束原因 ${finish}` };
             } else {
-            // EMPTY_RESPONSE：stop 且零文本零工具调用 → 空回答错误
-            if (finish === 'stop' && !hasAnyContent && toolAccum.size === 0) {
-              yield { type: 'error', message: 'EMPTY_RESPONSE: 模型返回空回答（stop 且无内容）' };
-            } else if (finish === 'length' && hasAnyContent) {
-              // 截断且有部分输出 → truncated 事件（前端提示"发送'继续'续写"）
-              yield { type: 'truncated', message: '回答被截断（达到输出上限），已有输出保留。可发送"继续"让模型接着输出。' };
-            } else {
-              // 收尾：把累积的 tool_calls 全部发出去（仅发 id/name 完整的；max-tokens 截断时丢弃未闭合）
-              for (const acc of toolAccum.values()) {
-                // 未闭合（缺 id 或 name）且是截断 → 丢弃（参数不完整不能安全执行）
-                if (finish === 'length' && (!acc.id || !acc.name)) continue;
-                yield {
-                  type: 'tool_call_delta',
-                  id: acc.id,
-                  name: acc.name,
-                  argumentsDelta: acc.arguments,
-                };
+              // EMPTY_RESPONSE：stop 且零文本零工具调用 → 空回答错误
+              if (finish === 'stop' && !hasAnyContent && toolAccum.size === 0) {
+                yield { type: 'error', message: 'EMPTY_RESPONSE: 模型返回空回答（stop 且无内容）' };
+              } else if (finish === 'length' && hasAnyContent) {
+                // 截断且有部分输出 → truncated 事件（前端提示"发送'继续'续写"）
+                yield { type: 'truncated', message: '回答被截断（达到输出上限），已有输出保留。可发送"继续"让模型接着输出。' };
+              } else {
+                // 收尾：把累积的 tool_calls 全部发出去（仅发 id/name 完整的；max-tokens 截断时丢弃未闭合）。
+                // 只允许第一次终止 chunk 发出，兼容网关重复发送 finish chunk 的行为。
+                if (!toolCallsEmitted) {
+                  for (const acc of toolAccum.values()) {
+                    // 未闭合（缺 id 或 name）且是截断 → 丢弃（参数不完整不能安全执行）
+                    if (finish === 'length' && (!acc.id || !acc.name)) continue;
+                    yield {
+                      type: 'tool_call_delta',
+                      id: acc.id,
+                      name: acc.name,
+                      argumentsDelta: acc.arguments,
+                    };
+                  }
+                  toolCallsEmitted = true;
+                }
+                yield { type: 'finish', finishReason: finish };
               }
-              yield { type: 'finish', finishReason: finish };
-            }
             }
           }
         }

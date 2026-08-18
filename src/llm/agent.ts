@@ -12,7 +12,7 @@
  *   - 工具执行出错 → 把错误文本回填给模型（让它决定如何应对），而不是中断整个对话
  */
 
-import type { ChatMessage, ToolCall } from './types';
+import type { ChatMessage, ChatOptions, ToolCall } from './types';
 import type { ChatProvider } from './provider';
 import type { ToolRegistry } from '../tools/registry';
 import type { EvidenceValidator, CitationVerdict, Verdict } from '../validation/evidence';
@@ -89,7 +89,13 @@ export interface StructuredCitation {
 export type AgentStreamEvent =
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_start'; name: string; arguments: string; callId: string }
-  | { type: 'tool_end'; name: string; result: string; ok: boolean }
+  | { type: 'tool_end'; name: string; result: string; ok: boolean; callId?: string; elapsedMs?: number }
+  /** 观测事件：一次模型请求开始。日志包装器消费后不会转发到前端。 */
+  | { type: 'model_start'; round: number }
+  /** 观测事件：模型流收到首个输出字节，elapsedMs 为本轮相对耗时。 */
+  | { type: 'model_first_byte'; round: number; elapsedMs: number }
+  /** 观测事件：一次模型请求结束（正常、报错或取消都会尽量发出）。 */
+  | { type: 'model_end'; round: number; elapsedMs: number; firstByteMs?: number; finishReason?: string; toolCallCount: number }
   | { type: 'citations'; citations: StructuredCitation[] }
   /** 上下文窗口用量（每轮模型调用前上报；压缩后会上报压缩后用量） */
   | { type: 'context_usage'; usedTokens: number; contextWindow: number; status: 'ok' | 'compress' | 'reject'; compacted?: boolean; removedCount?: number }
@@ -141,6 +147,82 @@ export function buildDefaultSystemPrompt(): string {
 /** 默认 system prompt（创建 agent 时调用 buildDefaultSystemPrompt() 获得带时间的版本） */
 export const DEFAULT_SYSTEM_PROMPT = buildDefaultSystemPrompt();
 
+interface ModelStreamResult {
+  content: string;
+  toolCalls: ToolCall[];
+  truncated: boolean;
+}
+
+/**
+ * 消费一轮模型流并统一记录模型观测数据。
+ * onFirstByte 由 provider 在收到首个 SSE 数据块时调用；测试 doubles
+ * 不实现该回调时，则退化为首个归一化事件作为首字节。
+ */
+async function consumeModelStream(
+  provider: ChatProvider,
+  options: ChatOptions,
+  round: number,
+  onEvent: (ev: AgentStreamEvent) => void,
+  onTextDelta?: (delta: string) => void,
+): Promise<ModelStreamResult> {
+  const startedAt = Date.now();
+  let firstByteMs: number | undefined;
+  let finishReason: string | undefined;
+  let truncated = false;
+  const contentParts: string[] = [];
+  const toolCalls: ToolCall[] = [];
+
+  onEvent({ type: 'model_start', round });
+  const markFirstByte = () => {
+    if (firstByteMs !== undefined) return;
+    firstByteMs = Date.now() - startedAt;
+    onEvent({ type: 'model_first_byte', round, elapsedMs: firstByteMs });
+  };
+
+  try {
+    for await (const ev of provider.chatStream({
+      ...options,
+      onFirstByte: markFirstByte,
+    })) {
+      if (ev.type === 'text_delta') {
+        markFirstByte();
+        contentParts.push(ev.delta);
+        onTextDelta?.(ev.delta);
+        onEvent({ type: 'text_delta', delta: ev.delta });
+      } else if (ev.type === 'tool_call_delta') {
+        markFirstByte();
+        // 累积 tool_calls（provider 已保证同一响应只发一次完整调用）
+        toolCalls.push({ id: ev.id, name: ev.name, arguments: ev.argumentsDelta });
+      } else if (ev.type === 'finish') {
+        markFirstByte();
+        finishReason = ev.finishReason;
+        if (ev.finishReason === 'length') {
+          // max-tokens 截断：标记（不当完成）
+          truncated = true;
+        }
+      } else if (ev.type === 'truncated') {
+        markFirstByte();
+        truncated = true;
+        // 截断提示（有部分输出）
+        onEvent({ type: 'error', message: ev.message });
+      } else if (ev.type === 'error') {
+        throw new Error(ev.message);
+      }
+    }
+  } finally {
+    onEvent({
+      type: 'model_end',
+      round,
+      elapsedMs: Date.now() - startedAt,
+      firstByteMs,
+      finishReason,
+      toolCallCount: toolCalls.length,
+    });
+  }
+
+  return { content: contentParts.join(''), toolCalls, truncated };
+}
+
 export function createAgent(config: AgentConfig) {
   const {
     provider,
@@ -157,10 +239,10 @@ export function createAgent(config: AgentConfig) {
     maxConsecutiveFails = 3,
   } = config;
 
-  async function run(userInput: string): Promise<AgentRunResult> {
+  async function run(userInput: string, signal?: AbortSignal): Promise<AgentRunResult> {
     // run() 内部走流式，收集全部事件（保持向后兼容）
     const events: AgentStreamEvent[] = [];
-    await runStream(userInput, (ev) => events.push(ev));
+    await runStream(userInput, (ev) => events.push(ev), undefined, signal);
     const finalEvent = [...events].reverse().find((e) => e.type === 'complete' || e.type === 'error');
     if (finalEvent?.type === 'error') throw new Error(finalEvent.message);
     return buildRunResultFromEvents(userInput, events, finalEvent?.type === 'complete' ? finalEvent.queryId : `q_${randomUUID().slice(0, 8)}`);
@@ -175,11 +257,12 @@ export function createAgent(config: AgentConfig) {
     userInput: string,
     onEvent: (ev: AgentStreamEvent) => void,
     history?: ChatMessage[],
+    parentSignal?: AbortSignal,
   ): Promise<void> {
     // 全局超时包裹：整个 agent 调用超过 timeoutMs → 中断
-    await withAgentTimeout(timeoutMs, onEvent, async () => {
-      await runStreamInner(userInput, onEvent, history);
-    });
+    await withAgentTimeout(timeoutMs, onEvent, async (signal) => {
+      await runStreamInner(userInput, onEvent, history, signal);
+    }, parentSignal);
   }
 
   /** runStream 实际逻辑（被超时包裹） */
@@ -187,6 +270,7 @@ export function createAgent(config: AgentConfig) {
     userInput: string,
     onEvent: (ev: AgentStreamEvent) => void,
     history?: ChatMessage[],
+    signal?: AbortSignal,
   ): Promise<void> {
     const messages: ChatMessage[] = [];
     if (systemPrompt) {
@@ -210,6 +294,7 @@ export function createAgent(config: AgentConfig) {
     let compressed = false;
     let finalAnswer = '';
     let citations: StructuredCitation[] | undefined;
+    let modelRound = 0;
     // 失败止损：跨迭代计数连续失败
     const failureTracker = new FailureTracker(maxConsecutiveFails);
     // 重复调用检测：连续相同工具调用（成功也抓）→ 提醒模型停止空转
@@ -228,7 +313,7 @@ export function createAgent(config: AgentConfig) {
             return;
           }
           if (win.status === 'compress' && !compressed) {
-            const compResult = await compactionEngine.maybeCompress(messages);
+            const compResult = await compactionEngine.maybeCompress(messages, signal);
             if (compResult.compacted) {
               messages.length = 0;
               messages.push(...compResult.messages);
@@ -251,33 +336,21 @@ export function createAgent(config: AgentConfig) {
         let contentParts: string[] = [];
         let truncated = false; // finish_reason=length 截断标记
         try {
-          for await (const ev of provider.chatStream({
+          const modelResult = await consumeModelStream(provider, {
             model,
             messages,
             tools: tools.toDefinitions(),
             temperature,
             maxTokens,
-          })) {
-            if (ev.type === 'text_delta') {
-              contentParts.push(ev.delta);
-              onEvent({ type: 'text_delta', delta: ev.delta });
-            } else if (ev.type === 'tool_call_delta') {
-              // 累积 tool_calls（可能分片）
-              toolCalls.push({ id: ev.id, name: ev.name, arguments: ev.argumentsDelta });
-            } else if (ev.type === 'finish' && ev.finishReason === 'length') {
-              // max-tokens 截断：标记（不当完成）
-              truncated = true;
-            } else if (ev.type === 'truncated') {
-              // 截断提示（有部分输出）
-              onEvent({ type: 'error', message: ev.message });
-            } else if (ev.type === 'error') {
-              throw new Error(ev.message);
-            }
-          }
+            signal,
+          }, ++modelRound, onEvent, (delta) => contentParts.push(delta));
+          toolCalls = modelResult.toolCalls;
+          truncated = modelResult.truncated;
         } catch (err) {
+          if (signal?.aborted) return;
           // 溢出恢复
           if (compactionEngine && (err as { code?: string }).code === 'CONTEXT_WINDOW_EXCEEDED' && !compressed) {
-            const compResult = await compactionEngine.forceCompress(messages);
+            const compResult = await compactionEngine.forceCompress(messages, signal);
             if (compResult.compacted) {
               messages.length = 0;
               messages.push(...compResult.messages);
@@ -328,22 +401,23 @@ export function createAgent(config: AgentConfig) {
             try {
               const tool = tools.get(call.name);
               const args = JSON.parse(call.arguments || '{}');
-              const timed = await withToolTimeout(() => tool.execute(args), toolTimeoutMs);
+              const timed = await withToolTimeout(() => tool.execute(args, signal), toolTimeoutMs, signal);
               if (timed.timedOut) {
                 const content = JSON.stringify({ error: `工具 ${call.name} 执行超时（${toolTimeoutMs}ms）`, code: 'TOOL_TIMEOUT' });
-                onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: false });
+                onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: false, callId: call.id, elapsedMs: Date.now() - started });
                 return { call, content, ok: false, elapsedMs: Date.now() - started };
               }
               const content = JSON.stringify(timed.result);
-              onEvent({ type: 'tool_end', name: call.name, result: content, ok: true });
+              onEvent({ type: 'tool_end', name: call.name, result: content, ok: true, callId: call.id, elapsedMs: Date.now() - started });
               return { call, content, ok: true, elapsedMs: Date.now() - started };
             } catch (err) {
               const message = err instanceof Error ? err.message : String(err);
-              onEvent({ type: 'tool_end', name: call.name, result: message, ok: false });
+              onEvent({ type: 'tool_end', name: call.name, result: message, ok: false, callId: call.id, elapsedMs: Date.now() - started });
               return { call, content: JSON.stringify({ error: message }), ok: false, elapsedMs: Date.now() - started };
             }
           }),
         );
+        if (signal?.aborted) return;
 
         for (const r of results) {
           executions.push({
@@ -384,22 +458,15 @@ export function createAgent(config: AgentConfig) {
           role: 'user',
           content: '请立即给出最终回答。基于你已有的信息回答；如果没有信息，明确说"知识库中未找到相关信息"或"未能获取到准确信息"。不要调用任何工具。',
         });
-        let forced = '';
-        for await (const ev of provider.chatStream({
+        const forcedResult = await consumeModelStream(provider, {
           model,
           messages,
           tools: undefined, // 无工具 → 只能回答
           temperature,
           maxTokens,
-        })) {
-          if (ev.type === 'text_delta') {
-            forced += ev.delta;
-            onEvent({ type: 'text_delta', delta: ev.delta });
-          } else if (ev.type === 'error') {
-            throw new Error(ev.message);
-          }
-        }
-        finalAnswer = forced;
+          signal,
+        }, ++modelRound, onEvent);
+        finalAnswer = forcedResult.content;
       }
 
       // 4c. 兜底仍空 → 发 error 事件（不静默 complete）
@@ -453,19 +520,20 @@ export function createAgent(config: AgentConfig) {
    *        - 查不到 → 拒答
    * 模型裁决 = 有 deep 的理解力（济南→天气），并行+短路 = 快。
    */
-  async function fastRag(userInput: string, opts: FastRagOptions, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[]): Promise<void> {
+  async function fastRag(userInput: string, opts: FastRagOptions, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[], parentSignal?: AbortSignal): Promise<void> {
     // 全局超时包裹
-    await withAgentTimeout(timeoutMs, onEvent, async () => {
-      await fastRagInner(userInput, opts, onEvent, history);
-    });
+    await withAgentTimeout(timeoutMs, onEvent, async (signal) => {
+      await fastRagInner(userInput, opts, onEvent, history, signal);
+    }, parentSignal);
   }
 
   /** fastRag 实际逻辑（被超时包裹） */
-  async function fastRagInner(userInput: string, opts: FastRagOptions, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[]): Promise<void> {
+  async function fastRagInner(userInput: string, opts: FastRagOptions, onEvent: (ev: AgentStreamEvent) => void, history?: ChatMessage[], signal?: AbortSignal): Promise<void> {
     const queryId = `q_${randomUUID().slice(0, 8)}`;
-  const topK = opts.topK ?? 5;
-  const threshold = opts.retrievalThreshold ?? 0.2;
+    const topK = opts.topK ?? 5;
+    const threshold = opts.retrievalThreshold ?? 0.2;
     let answer = ''; // 提升到 try 外（catch 需访问）
+    let modelRound = 0;
 
     // 0. 规则快速短路：铁定日常（1+1/你好）→ 直接答，零成本（不检索不裁决）
     if (!history?.length && isGeneralQuestion(userInput)) {
@@ -473,7 +541,8 @@ export function createAgent(config: AgentConfig) {
       const contextWindow = opts.contextWindow ?? Number(process.env.LLM_CONTEXT_WINDOW ?? 32_000);
       const used = estimateTokens(systemPrompt) + estimateTokens(userInput);
       onEvent({ type: 'context_usage', usedTokens: used, contextWindow, status: 'ok' });
-      await generateDirectAnswer(userInput, provider, model, maxTokens, onEvent, history);
+      await generateDirectAnswer(userInput, provider, model, maxTokens, onEvent, history, signal, ++modelRound);
+      if (signal?.aborted) return;
       onEvent({ type: 'complete', queryId });
       return;
     }
@@ -495,8 +564,13 @@ export function createAgent(config: AgentConfig) {
           callId: 'router',
         });
       }
+      const routerStartedAt = Date.now();
+      let routerElapsedMs: number | undefined;
       const routerPromise = opts.router
-        ? resolveRouterDecision(opts.router, userInput, history, opts.routerTimeoutMs)
+        ? resolveRouterDecision(opts.router, userInput, history, opts.routerTimeoutMs, signal).then((decision) => {
+            routerElapsedMs = Date.now() - routerStartedAt;
+            return decision;
+          })
         : Promise.resolve<RouterDecision | undefined>(undefined);
       const prefetchPromise = opts.router && opts.prefetch
         ? Promise.resolve().then(() => opts.prefetch!(heuristicQuery)).catch((err: unknown) => {
@@ -505,6 +579,7 @@ export function createAgent(config: AgentConfig) {
           })
         : Promise.resolve<unknown>(undefined);
       const [decision, prefetched] = await Promise.all([routerPromise, prefetchPromise]);
+      if (signal?.aborted) return;
 
       if (opts.router && decision) {
         onEvent({
@@ -512,6 +587,8 @@ export function createAgent(config: AgentConfig) {
           name: 'router',
           result: JSON.stringify(decision),
           ok: !decision.fallback,
+          callId: 'router',
+          elapsedMs: routerElapsedMs ?? Date.now() - routerStartedAt,
         });
       }
 
@@ -526,7 +603,8 @@ export function createAgent(config: AgentConfig) {
       );
 
       if (canBypassKnowledge) {
-        await generateDirectAnswer(userInput, provider, model, maxTokens, onEvent, history);
+        await generateDirectAnswer(userInput, provider, model, maxTokens, onEvent, history, signal, ++modelRound);
+        if (signal?.aborted) return;
         onEvent({ type: 'complete', queryId });
         return;
       }
@@ -542,6 +620,7 @@ export function createAgent(config: AgentConfig) {
       const dual = routeQuery !== rawInput;
       let results: Awaited<ReturnType<FastRagOptions['retrieve']>>;
       let retrievalError: string | undefined;
+      let retrievalStartedAt = Date.now();
       if (skipKnowledgeSearch) {
         results = [];
       } else {
@@ -552,6 +631,7 @@ export function createAgent(config: AgentConfig) {
           callId: 'fastrag',
         });
         const queries = dual ? [routeQuery, rawInput] : [routeQuery];
+        retrievalStartedAt = Date.now();
         const settled = await Promise.allSettled(queries.map((query) => {
           const hint = query === heuristicQuery ? prefetched : undefined;
           return opts.retrieve(query, hint);
@@ -583,6 +663,8 @@ export function createAgent(config: AgentConfig) {
           name: 'search_knowledge',
           result: JSON.stringify({ total: results.length, maxScore, dual, status: retrievalStatus, error: retrievalError }),
           ok: !retrievalError,
+          callId: 'fastrag',
+          elapsedMs: Date.now() - retrievalStartedAt,
         });
       }
 
@@ -662,28 +744,20 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
             content: '这是你最后一次调用工具的机会。如果还需要信息，调用一次工具；然后必须基于所有已获得的信息给出最终回答。如果信息不足，明确说"未能获取到准确信息"。',
           });
         }
-        for await (const ev of provider.chatStream({
+        const modelResult = await consumeModelStream(provider, {
           model,
           messages,
           tools: toolDefs,
           temperature,
           maxTokens,
-        })) {
-          if (ev.type === 'text_delta') {
-            contentParts.push(ev.delta);
-            answer += ev.delta;
-            onEvent({ type: 'text_delta', delta: ev.delta });
-          } else if (ev.type === 'tool_call_delta') {
-            toolCalls.push({ id: ev.id, name: ev.name, arguments: ev.argumentsDelta });
-          } else if (ev.type === 'finish' && ev.finishReason === 'length') {
-            truncated = true;
-          } else if (ev.type === 'truncated') {
-            onEvent({ type: 'error', message: ev.message });
-          } else if (ev.type === 'error') {
-            throw new Error(ev.message);
-          }
-        }
-        messages.push({ role: 'assistant', content: contentParts.join(''), ...(toolCalls.length ? { toolCalls } : {}) });
+          signal,
+        }, ++modelRound, onEvent, (delta) => {
+          contentParts.push(delta);
+          answer += delta;
+        });
+        toolCalls = modelResult.toolCalls;
+        truncated = modelResult.truncated;
+        messages.push({ role: 'assistant', content: modelResult.content, ...(toolCalls.length ? { toolCalls } : {}) });
         if (!toolCalls.length) {
           // 截断且无内容 → 不当完成（交给兜底/错误处理）
           if (truncated && !answer) {
@@ -696,6 +770,7 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
         // 执行工具（工具级超时：withToolTimeout）
         for (const call of toolCalls) {
           onEvent({ type: 'tool_start', name: call.name, arguments: call.arguments, callId: call.id });
+          const startedAt = Date.now();
           // 重复调用检测（无论成败都记，post-execute）
           const reminder = repeatDetector.record(call);
           if (reminder) {
@@ -704,10 +779,10 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
           try {
             const tool = tools.get(call.name);
             const args = JSON.parse(call.arguments || '{}');
-            const timed = await withToolTimeout(() => tool.execute(args), toolTimeoutMs);
+            const timed = await withToolTimeout(() => tool.execute(args, signal), toolTimeoutMs, signal);
             if (timed.timedOut) {
               const content = JSON.stringify({ error: `工具 ${call.name} 执行超时（${toolTimeoutMs}ms）`, code: 'TOOL_TIMEOUT' });
-              onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: false });
+              onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: false, callId: call.id, elapsedMs: Date.now() - startedAt });
               messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content });
               if (failureTracker.record(false)) {
                 messages.push({ role: 'user', content: failureTracker.stopPrompt() });
@@ -715,16 +790,17 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
               continue;
             }
             const content = JSON.stringify(timed.result);
-            onEvent({ type: 'tool_end', name: call.name, result: content, ok: true });
+            onEvent({ type: 'tool_end', name: call.name, result: content, ok: true, callId: call.id, elapsedMs: Date.now() - startedAt });
             messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content });
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
-            onEvent({ type: 'tool_end', name: call.name, result: message, ok: false });
+            onEvent({ type: 'tool_end', name: call.name, result: message, ok: false, callId: call.id, elapsedMs: Date.now() - startedAt });
             messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: JSON.stringify({ error: message }) });
             // 失败止损：连续失败达到阈值 → 注入止损提示
             if (failureTracker.record(false)) {
               messages.push({ role: 'user', content: failureTracker.stopPrompt() });
             }
+            if (signal?.aborted) return;
           }
         }
       }
@@ -735,20 +811,15 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
           role: 'user',
           content: '请立即给出回答。基于你已有的信息回答；如果没有信息，明确说"未能获取到准确信息，建议通过其他渠道查询"。不要调用任何工具。',
         });
-        for await (const ev of provider.chatStream({
+        const forcedResult = await consumeModelStream(provider, {
           model,
           messages,
           tools: undefined, // 无工具 → 模型只能回答，不会把调用写成文本
           temperature,
           maxTokens,
-        })) {
-          if (ev.type === 'text_delta') {
-            answer += ev.delta;
-            onEvent({ type: 'text_delta', delta: ev.delta });
-          } else if (ev.type === 'error') {
-            throw new Error(ev.message);
-          }
-        }
+          signal,
+        }, ++modelRound, onEvent);
+        answer += forcedResult.content;
       }
 
       // 4b. 兜底仍空 → 发 error 事件（不静默 complete）
@@ -785,6 +856,7 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
       }
       onEvent({ type: 'complete', queryId });
     } catch (err) {
+      if (signal?.aborted) return;
       // 流中断且已有部分输出 → 保留已输出 + 发 interrupted 错误（正常返回，回答已可用）
       if (answer) {
         onEvent({ type: 'error', message: '回答被中断（网络或服务异常），已输出部分保留。' });
@@ -918,6 +990,8 @@ async function generateContextualAnswer(
   maxTokens: number | undefined,
   tools: ToolRegistry,
   onEvent: (ev: AgentStreamEvent) => void,
+  signal?: AbortSignal,
+  startingRound = 1,
 ): Promise<void> {
   const now = new Date();
   const dateStr = now.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
@@ -939,40 +1013,33 @@ ${userInput}
   // 带工具循环：模型可调 fetch_url 等工具
   const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
   for (let i = 0; i < 4; i++) {
-    let toolCalls: ToolCall[] = [];
-    let contentParts: string[] = [];
-    for await (const ev of provider.chatStream({
+    const modelResult = await consumeModelStream(provider, {
       model,
       messages,
       tools: tools.toDefinitions(),
       temperature: 0.7,
       maxTokens,
-    })) {
-      if (ev.type === 'text_delta') {
-        contentParts.push(ev.delta);
-        onEvent({ type: 'text_delta', delta: ev.delta });
-      } else if (ev.type === 'tool_call_delta') {
-        toolCalls.push({ id: ev.id, name: ev.name, arguments: ev.argumentsDelta });
-      } else if (ev.type === 'error') {
-        throw new Error(ev.message);
-      }
-    }
-    messages.push({ role: 'assistant', content: contentParts.join(''), ...(toolCalls.length ? { toolCalls } : {}) });
+      signal,
+    }, startingRound + i, onEvent);
+    const toolCalls = modelResult.toolCalls;
+    messages.push({ role: 'assistant', content: modelResult.content, ...(toolCalls.length ? { toolCalls } : {}) });
     if (!toolCalls.length) break; // 无工具调用 → 完成
 
     // 执行工具
     for (const call of toolCalls) {
       onEvent({ type: 'tool_start', name: call.name, arguments: call.arguments, callId: call.id });
+      const startedAt = Date.now();
       try {
         const tool = tools.get(call.name);
         const args = JSON.parse(call.arguments || '{}');
-        const output = await tool.execute(args);
+        const output = await tool.execute(args, signal);
         const content = JSON.stringify(output);
-        onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: true });
+        onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: true, callId: call.id, elapsedMs: Date.now() - startedAt });
         messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content });
       } catch (err) {
+        if (signal?.aborted) return;
         const message = err instanceof Error ? err.message : String(err);
-        onEvent({ type: 'tool_end', name: call.name, result: message, ok: false });
+        onEvent({ type: 'tool_end', name: call.name, result: message, ok: false, callId: call.id, elapsedMs: Date.now() - startedAt });
         messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: JSON.stringify({ error: message }) });
       }
     }
@@ -984,11 +1051,12 @@ async function resolveRouterDecision(
   question: string,
   history: ChatMessage[] | undefined,
   timeoutMs: number | undefined,
+  signal?: AbortSignal,
 ): Promise<RouterDecision> {
   try {
     const request = router.decide
-      ? router.decide(question, history)
-      : router.classify(question, history).then((intent) => ({
+      ? router.decide(question, history, signal)
+      : router.classify(question, history, signal).then((intent) => ({
           intent,
           query: buildSearchQuery(question, history),
           // 旧 Router 没有校准置信度，不允许它绕过检索。
@@ -1111,6 +1179,8 @@ async function generateDirectAnswer(
   maxTokens: number | undefined,
   onEvent: (ev: AgentStreamEvent) => void,
   history?: ChatMessage[],
+  signal?: AbortSignal,
+  round = 1,
 ): Promise<void> {
   // 无检索的轻量 prompt：正常对话（带当前日期时间，模型才能答"今天几号"）
   const now = new Date();
@@ -1124,19 +1194,15 @@ async function generateDirectAnswer(
     : '';
   const directPrompt = `你是一个友善的企业知识库助手。今天是 ${dateStr}，现在是 ${timeStr}。用户问了常识或闲聊问题，请正常回答（不需要检索知识库）。${historyText ? `\n【对话历史】\n${historyText}` : ''}\n用户：${userInput}`;
   try {
-    for await (const ev of provider.chatStream({
+    await consumeModelStream(provider, {
       model,
       messages: [{ role: 'user', content: directPrompt }],
       temperature: 0.7,
       maxTokens,
-    })) {
-      if (ev.type === 'text_delta') {
-        onEvent({ type: 'text_delta', delta: ev.delta });
-      } else if (ev.type === 'error') {
-        throw new Error(ev.message);
-      }
-    }
+      signal,
+    }, round, onEvent);
   } catch (err) {
+    if (signal?.aborted) return;
     onEvent({ type: 'error', message: err instanceof Error ? err.message : String(err) });
   }
 }

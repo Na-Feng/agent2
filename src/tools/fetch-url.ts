@@ -21,6 +21,39 @@ export interface FetchUrlConfig {
   maxBytes?: number;
   /** 超时 ms，默认 15000 */
   timeoutMs?: number;
+  /** 自定义 HTTP 客户端（测试注入用） */
+  fetchImpl?: typeof fetch;
+}
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) {
+    if (!reason.name) reason.name = 'AbortError';
+    return reason;
+  }
+  const error = new Error('请求已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw createAbortError(signal.reason);
+}
+
+/** 等待一个 Promise，同时让调用方的取消信号立即结束等待。 */
+async function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  throwIfAborted(signal);
+
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => reject(createAbortError(signal.reason));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /** 判断 IP 是否内网/私网（SSRF 防护），支持 IPv4 + IPv6 */
@@ -47,6 +80,7 @@ function isPrivateIp(ip: string): boolean {
 export function createFetchUrlTool(config: FetchUrlConfig = {}): Tool {
   const maxBytes = config.maxBytes ?? 100 * 1024;
   const timeoutMs = config.timeoutMs ?? 15_000;
+  const fetchImpl = config.fetchImpl ?? fetch;
 
   return {
     definition: {
@@ -67,9 +101,10 @@ export function createFetchUrlTool(config: FetchUrlConfig = {}): Tool {
       },
     },
 
-    async execute(args) {
+    async execute(args, signal) {
       const url = String(args.url ?? '').trim();
       if (!url) throw new Error('fetch_url 需要 url 参数');
+      throwIfAborted(signal);
 
       // 1. 协议校验
       let parsed: URL;
@@ -91,22 +126,31 @@ export function createFetchUrlTool(config: FetchUrlConfig = {}): Tool {
         }
         // 域名解析（若 hostname 是 IP 直接查）
         const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(host);
-        const ips = isIp ? [host] : (await dns.lookup(host, { all: true })).map((a) => a.address);
+        const ips = isIp
+          ? [host]
+          : (await awaitWithSignal(dns.lookup(host, { all: true }), signal)).map((a) => a.address);
         for (const ip of ips) {
           if (isPrivateIp(ip)) {
             throw new Error(`拒绝访问内网地址: ${ip}（SSRF 防护）`);
           }
         }
       } catch (err) {
+        if (signal?.aborted) throw createAbortError(signal.reason);
         // 重抛所有 SSRF 拦截错误；仅 DNS 解析失败放行
         if (err instanceof Error && (err.message.includes('SSRF') || err.message.includes('本地地址'))) throw err;
       }
 
       // 3. 抓取（限大小 + 超时）
       const controller = new AbortController();
+      const onParentAbort = () => controller.abort(signal?.reason);
+      if (signal?.aborted) {
+        onParentAbort();
+      } else {
+        signal?.addEventListener('abort', onParentAbort, { once: true });
+      }
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const resp = await fetch(url, {
+        const resp = await fetchImpl(url, {
           signal: controller.signal,
           headers: { 'User-Agent': 'kb-agent/1.0' },
           redirect: 'follow',
@@ -140,12 +184,14 @@ export function createFetchUrlTool(config: FetchUrlConfig = {}): Tool {
           content: truncated,
         };
       } catch (err) {
+        if (signal?.aborted) throw createAbortError(signal.reason);
         if (err instanceof Error && err.name === 'AbortError') {
           throw new Error(`请求超时（${timeoutMs}ms）`);
         }
         throw err;
       } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onParentAbort);
       }
     },
   };

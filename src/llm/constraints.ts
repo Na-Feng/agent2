@@ -27,9 +27,22 @@ export async function withAgentTimeout(
   timeoutMs: number,
   onEvent: (ev: AgentStreamEvent) => void,
   fn: (signal: AbortSignal) => Promise<void>,
+  parentSignal?: AbortSignal,
 ): Promise<void> {
   const controller = new AbortController();
   let timedOut = false;
+  let parentAborted = false;
+  const abortFromParent = () => {
+    parentAborted = true;
+    controller.abort(parentSignal?.reason);
+  };
+
+  if (parentSignal?.aborted) {
+    abortFromParent();
+  } else {
+    parentSignal?.addEventListener('abort', abortFromParent, { once: true });
+  }
+
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -39,9 +52,11 @@ export async function withAgentTimeout(
     await fn(controller.signal);
   } catch (err) {
     // 超时已处理（发了 error 事件），这里忽略 fn 后续错误
-    if (!timedOut) throw err;
+    // 客户端主动断开时同样停止向上抛出，避免服务端重复记录已取消请求。
+    if (!timedOut && !parentAborted) throw err;
   } finally {
     clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', abortFromParent);
   }
 }
 

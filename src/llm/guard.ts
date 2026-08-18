@@ -104,9 +104,15 @@ export interface TimedResult<T> {
 export async function withToolTimeout<T>(
   fn: () => Promise<T>,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<TimedResult<T>> {
   let timedOut = false;
   let timeoutId: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('工具执行已取消');
+  }
 
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
@@ -114,9 +120,15 @@ export async function withToolTimeout<T>(
       reject(new Error(`TOOL_TIMEOUT (${timeoutMs}ms)`));
     }, timeoutMs);
   });
+  const abortPromise = signal
+    ? new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error('工具执行已取消'));
+        signal.addEventListener('abort', onAbort, { once: true });
+      })
+    : null;
 
   try {
-    const result = await Promise.race([fn(), timeoutPromise]);
+    const result = await Promise.race(abortPromise ? [fn(), timeoutPromise, abortPromise] : [fn(), timeoutPromise]);
     return { result, timedOut: false };
   } catch (err) {
     if (timedOut) {
@@ -125,6 +137,7 @@ export async function withToolTimeout<T>(
     throw err; // 工具自身错误，正常抛出
   } finally {
     clearTimeout(timeoutId);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
 }
 

@@ -11,7 +11,7 @@ export interface Tool {
   /** 暴露给模型的工具定义 */
   definition: ToolDefinition;
   /** 实际执行。参数已由调用方 JSON.parse 过。 */
-  execute(args: Record<string, unknown>): Promise<unknown>;
+  execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
 }
 
 export class ToolRegistry {

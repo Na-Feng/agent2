@@ -155,12 +155,17 @@ export async function POST(req: NextRequest) {
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
-      let aborted = false;
-      // 前端取消 → 标记中断（agent 跑完但不再往下走）
-      req.signal.addEventListener('abort', () => {
+      let aborted = req.signal.aborted;
+      const onAbort = () => {
         aborted = true;
         try { controller.close(); } catch { /* 已关闭 */ }
-      });
+      };
+      if (aborted) {
+        try { controller.close(); } catch { /* 已关闭 */ }
+        return;
+      }
+      // 前端取消 → 标记中断（agent 跑完但不再往下走）
+      req.signal.addEventListener('abort', onAbort, { once: true });
 
       const send = (obj: unknown) => {
         if (aborted) return; // 中断后不再发送
@@ -174,7 +179,7 @@ export async function POST(req: NextRequest) {
       let errored = false; // agent 内部已发过 error 事件（SSE 已通知前端），catch 里不重复发
       // 从事件收集模型发起的工具调用（跳过 fastRag 预检索的合成事件 callId='fastrag'）
       const trackEvents = (ev: { type: string; name?: string; arguments?: string; callId?: string }) => {
-        if (ev.type === 'tool_start' && ev.callId && ev.callId !== 'fastrag') {
+        if (ev.type === 'tool_start' && ev.callId && ev.callId !== 'fastrag' && ev.callId !== 'router') {
           toolCalls.push({ id: ev.callId, name: ev.name ?? '', arguments: ev.arguments ?? '{}' });
         }
         if (ev.type === 'error') errored = true;
@@ -208,7 +213,7 @@ export async function POST(req: NextRequest) {
             if (ev.type === 'text_delta') answer += ev.delta;
             if (ev.type === 'citations') citations = ev.citations;
             send(ev);
-          }, history); // 传历史给 Router（多轮记忆）
+          }, history, req.signal); // 传历史给 Router（多轮记忆）并支持客户端取消
         } else {
           // 标准 agent（deep）：多轮检索 + 工具循环（含 fetch_url 抓实时数据）
           await runWithLogStream(question.trim(), (ev) => {
@@ -216,11 +221,11 @@ export async function POST(req: NextRequest) {
             if (ev.type === 'text_delta') answer += ev.delta;
             if (ev.type === 'citations') citations = ev.citations;
             send(ev);
-          }, history);
+          }, history, req.signal);
         }
 
         // 前端中断 → 不存回（对话不完整，避免污染历史）
-        if (aborted) return;
+        if (aborted || req.signal.aborted) return;
 
         // 存回会话（一次事务写一轮）
         sStore.appendTurn(sid!, turn, [
@@ -241,6 +246,7 @@ export async function POST(req: NextRequest) {
           send({ type: 'error', message: err instanceof Error ? err.message : String(err) });
         }
       } finally {
+        req.signal.removeEventListener('abort', onAbort);
         try { controller.close(); } catch { /* 已关闭 */ }
       }
     },

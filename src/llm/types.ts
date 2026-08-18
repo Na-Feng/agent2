@@ -48,6 +48,8 @@ export interface ChatOptions {
   maxTokens?: number;
   /** 可选请求取消信号（Router 超时/客户端中断时使用） */
   signal?: AbortSignal;
+  /** 流式响应收到首个 SSE 数据块时回调（仅观测，不改变协议载荷） */
+  onFirstByte?: () => void;
 }
 
 /** 非流式响应 */
