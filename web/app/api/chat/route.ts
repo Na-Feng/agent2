@@ -208,6 +208,7 @@ export async function POST(req: NextRequest) {
             contextWindow: Number(process.env.LLM_CONTEXT_WINDOW ?? 32_000),
             // fast 模式检索已预完成：只放行 fetch_url（模型自调 search_knowledge 的结果不进 citations，引用对不齐）
             allowedTools: ['fetch_url'],
+            maxIterations: Number(process.env.FAST_RAG_MAX_ITERATIONS ?? 4),
           }, (ev) => {
             trackEvents(ev);
             if (ev.type === 'text_delta') answer += ev.delta;

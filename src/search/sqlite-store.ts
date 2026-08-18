@@ -13,6 +13,7 @@
 import Database from 'better-sqlite3';
 import path from 'node:path';
 import fs from 'node:fs';
+import type { ChunkType } from './chunker/types';
 
 export interface ChunkRecord {
   id: string;
@@ -25,6 +26,24 @@ export interface ChunkRecord {
   page: number | null;
   chunkIndex: number;
   content: string;
+  /** 原始文本（用于引用和证据验证） */
+  rawContent?: string;
+  /** 检索文本（用于 BM25 和 Embedding 检索） */
+  retrievalText?: string;
+  /** 知识单元类型 */
+  chunkType?: ChunkType;
+  /** 父级节点 ID */
+  parentId?: string | null;
+  /** 章节节点 ID */
+  sectionId?: string | null;
+  /** 前驱 Chunk ID */
+  prevId?: string | null;
+  /** 后继 Chunk ID */
+  nextId?: string | null;
+  /** 估算 Token 数 */
+  tokenCount?: number;
+  /** 扩展元数据 */
+  metadata?: Record<string, unknown>;
   embedding: Float32Array;
 }
 
@@ -92,9 +111,26 @@ export class SQLiteStore {
         section_path TEXT,
         page INTEGER,
         content TEXT NOT NULL,
+        raw_content TEXT,
+        retrieval_text TEXT,
+        chunk_type TEXT,
+        parent_id TEXT,
+        section_id TEXT,
+        prev_id TEXT,
+        next_id TEXT,
+        token_count INTEGER,
+        metadata TEXT,
         embedding BLOB NOT NULL
       );
+    `);
+
+    // 必须在建索引和虚拟表前执行迁移，确保老数据库补齐 parent_id / section_id 等列
+    this.migrate();
+
+    this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+      CREATE INDEX IF NOT EXISTS idx_chunks_parent ON chunks(parent_id);
+      CREATE INDEX IF NOT EXISTS idx_chunks_section ON chunks(section_id);
 
       -- FTS5 虚拟表：BM25 全文检索
       -- 两个表，两种 tokenizer，互补中文匹配：
@@ -112,35 +148,65 @@ export class SQLiteStore {
         tokenize='trigram'
       );
 
-      -- 触发器：chunks 增删改时同步两 FTS 表
+      -- 触发器：chunks 增删改时同步两 FTS 表（优先同步检索专用文本）
       CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-        INSERT INTO chunks_fts_uni(rowid, content) VALUES (new.rowid, new.content);
-        INSERT INTO chunks_fts_tri(rowid, content) VALUES (new.rowid, new.content);
+        INSERT INTO chunks_fts_uni(rowid, content) VALUES (new.rowid, COALESCE(new.retrieval_text, new.content));
+        INSERT INTO chunks_fts_tri(rowid, content) VALUES (new.rowid, COALESCE(new.retrieval_text, new.content));
       END;
       CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-        INSERT INTO chunks_fts_uni(chunks_fts_uni, rowid, content) VALUES('delete', old.rowid, old.content);
-        INSERT INTO chunks_fts_tri(chunks_fts_tri, rowid, content) VALUES('delete', old.rowid, old.content);
+        INSERT INTO chunks_fts_uni(chunks_fts_uni, rowid, content) VALUES('delete', old.rowid, COALESCE(old.retrieval_text, old.content));
+        INSERT INTO chunks_fts_tri(chunks_fts_tri, rowid, content) VALUES('delete', old.rowid, COALESCE(old.retrieval_text, old.content));
       END;
       CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
-        INSERT INTO chunks_fts_uni(chunks_fts_uni, rowid, content) VALUES('delete', old.rowid, old.content);
-        INSERT INTO chunks_fts_tri(chunks_fts_tri, rowid, content) VALUES('delete', old.rowid, old.content);
-        INSERT INTO chunks_fts_uni(rowid, content) VALUES (new.rowid, new.content);
-        INSERT INTO chunks_fts_tri(rowid, content) VALUES (new.rowid, new.content);
+        INSERT INTO chunks_fts_uni(chunks_fts_uni, rowid, content) VALUES('delete', old.rowid, COALESCE(old.retrieval_text, old.content));
+        INSERT INTO chunks_fts_tri(chunks_fts_tri, rowid, content) VALUES('delete', old.rowid, COALESCE(old.retrieval_text, old.content));
+        INSERT INTO chunks_fts_uni(rowid, content) VALUES (new.rowid, COALESCE(new.retrieval_text, new.content));
+        INSERT INTO chunks_fts_tri(rowid, content) VALUES (new.rowid, COALESCE(new.retrieval_text, new.content));
       END;
     `);
-    this.migrate();
   }
 
   /** 轻量迁移：CREATE TABLE IF NOT EXISTS 不会更新已存在的老表，后加的列在这里补齐 */
   private migrate(): void {
-    const cols = new Set(
+    const docCols = new Set(
       (this.db.prepare('PRAGMA table_info(documents)').all() as { name: string }[]).map((c) => c.name),
     );
-    if (!cols.has('content_hash')) {
+    if (!docCols.has('content_hash')) {
       this.db.exec('ALTER TABLE documents ADD COLUMN content_hash TEXT');
     }
-    if (!cols.has('version')) {
+    if (!docCols.has('version')) {
       this.db.exec("ALTER TABLE documents ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
+    }
+
+    const chunkCols = new Set(
+      (this.db.prepare('PRAGMA table_info(chunks)').all() as { name: string }[]).map((c) => c.name),
+    );
+    if (!chunkCols.has('raw_content')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN raw_content TEXT');
+    }
+    if (!chunkCols.has('retrieval_text')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN retrieval_text TEXT');
+    }
+    if (!chunkCols.has('chunk_type')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN chunk_type TEXT');
+    }
+    if (!chunkCols.has('parent_id')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN parent_id TEXT');
+    }
+    if (!chunkCols.has('section_id')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN section_id TEXT');
+    }
+    if (!chunkCols.has('prev_id')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN prev_id TEXT');
+    }
+    if (!chunkCols.has('next_id')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN next_id TEXT');
+    }
+    if (!chunkCols.has('token_count')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN token_count INTEGER');
+    }
+    if (!chunkCols.has('metadata')) {
+      this.db.exec('ALTER TABLE chunks ADD COLUMN metadata TEXT');
     }
   }
 
@@ -155,8 +221,8 @@ export class SQLiteStore {
         .run(doc.id, doc.title, doc.knowledgeBase, doc.source, chunks.length, doc.contentHash, doc.version, doc.createdAt);
 
       const stmt = this.db.prepare(
-        `INSERT INTO chunks (id, doc_id, chunk_index, section, section_path, page, content, embedding)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO chunks (id, doc_id, chunk_index, section, section_path, page, content, raw_content, retrieval_text, chunk_type, parent_id, section_id, prev_id, next_id, token_count, metadata, embedding)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const c of chunks) {
         stmt.run(
@@ -167,6 +233,15 @@ export class SQLiteStore {
           c.sectionPath ? JSON.stringify(c.sectionPath) : null,
           c.page,
           c.content,
+          c.rawContent ?? c.content,
+          c.retrievalText ?? c.content,
+          c.chunkType ?? 'paragraph',
+          c.parentId ?? null,
+          c.sectionId ?? null,
+          c.prevId ?? null,
+          c.nextId ?? null,
+          c.tokenCount ?? null,
+          c.metadata ? JSON.stringify(c.metadata) : null,
           toBlob(c.embedding),
         );
       }
@@ -185,8 +260,8 @@ export class SQLiteStore {
         .run(doc.source, chunks.length, doc.contentHash, doc.version, doc.createdAt, doc.id);
       this.db.prepare('DELETE FROM chunks WHERE doc_id = ?').run(doc.id);
       const stmt = this.db.prepare(
-        `INSERT INTO chunks (id, doc_id, chunk_index, section, section_path, page, content, embedding)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO chunks (id, doc_id, chunk_index, section, section_path, page, content, raw_content, retrieval_text, chunk_type, parent_id, section_id, prev_id, next_id, token_count, metadata, embedding)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const c of chunks) {
         stmt.run(
@@ -197,6 +272,15 @@ export class SQLiteStore {
           c.sectionPath ? JSON.stringify(c.sectionPath) : null,
           c.page,
           c.content,
+          c.rawContent ?? c.content,
+          c.retrievalText ?? c.content,
+          c.chunkType ?? 'paragraph',
+          c.parentId ?? null,
+          c.sectionId ?? null,
+          c.prevId ?? null,
+          c.nextId ?? null,
+          c.tokenCount ?? null,
+          c.metadata ? JSON.stringify(c.metadata) : null,
           toBlob(c.embedding),
         );
       }
@@ -246,6 +330,45 @@ export class SQLiteStore {
          WHERE c.doc_id = ? ORDER BY c.chunk_index`,
       )
       .all(docId) as ChunkRow[];
+    return rows.map(mapChunk);
+  }
+
+  /** 按 chunk ID 获取单个 chunk 详情 */
+  getChunkById(chunkId: string): ChunkRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT c.*, d.title, d.knowledge_base
+         FROM chunks c JOIN documents d ON d.id = c.doc_id
+         WHERE c.id = ? LIMIT 1`,
+      )
+      .get(chunkId) as ChunkRow | undefined;
+    return row ? mapChunk(row) : null;
+  }
+
+  /** 批量按 chunk ID 获取 chunk 详情（用于 Parent/Section 上下文恢复） */
+  getChunksByIds(chunkIds: string[]): ChunkRecord[] {
+    if (!chunkIds.length) return [];
+    const placeholders = chunkIds.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT c.*, d.title, d.knowledge_base
+         FROM chunks c JOIN documents d ON d.id = c.doc_id
+         WHERE c.id IN (${placeholders})`,
+      )
+      .all(...chunkIds) as ChunkRow[];
+    return rows.map(mapChunk);
+  }
+
+  /** 按 section_id 获取同章节的所有 chunk */
+  getChunksBySection(docId: string, sectionId: string): ChunkRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT c.*, d.title, d.knowledge_base
+         FROM chunks c JOIN documents d ON d.id = c.doc_id
+         WHERE c.doc_id = ? AND c.section_id = ?
+         ORDER BY c.chunk_index`,
+      )
+      .all(docId, sectionId) as ChunkRow[];
     return rows.map(mapChunk);
   }
 
@@ -368,6 +491,15 @@ interface ChunkRow {
   section_path: string | null;
   page: number | null;
   content: string;
+  raw_content?: string | null;
+  retrieval_text?: string | null;
+  chunk_type?: string | null;
+  parent_id?: string | null;
+  section_id?: string | null;
+  prev_id?: string | null;
+  next_id?: string | null;
+  token_count?: number | null;
+  metadata?: string | null;
   embedding: Buffer;
   title?: string; // JOIN documents 注入
   knowledge_base?: string; // JOIN documents 注入
@@ -397,6 +529,15 @@ function mapChunk(row: ChunkRow): ChunkRecord {
     page: row.page,
     chunkIndex: row.chunk_index,
     content: row.content,
+    rawContent: row.raw_content ?? row.content,
+    retrievalText: row.retrieval_text ?? row.content,
+    chunkType: (row.chunk_type as ChunkType) ?? 'paragraph',
+    parentId: row.parent_id ?? null,
+    sectionId: row.section_id ?? null,
+    prevId: row.prev_id ?? null,
+    nextId: row.next_id ?? null,
+    tokenCount: row.token_count ?? undefined,
+    metadata: parseMetadata(row.metadata),
     embedding: fromBlob(row.embedding),
   };
 }
@@ -411,3 +552,14 @@ function parseSectionPath(raw: string | null): string[] | null {
     return null;
   }
 }
+
+function parseMetadata(raw: string | null | undefined): Record<string, unknown> | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+

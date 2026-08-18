@@ -95,25 +95,34 @@ export function postProcess(results: SearchResult[], options: PostProcessOptions
   }
   work = kept;
 
-  // ---- ② 相邻 Chunk 合并 ----
-  // 同文档、chunk_index 相邻、合并后不超限 → 合并成一个长上下文
-  // （已合并的 chunk 标记 chunkIndex=-1，不再参与后续合并）
+  // ---- ② Parent / Section / Neighbor 上下文合并与扩展 ----
+  // 优先级：Parent (同一语义单元) > Section (同一章节主题) > Neighbor (物理相邻且同文档)
+  // 合并后不超 maxMergeLength，保留完整 rawContent 供引用
   const mergedList: SearchResult[] = [];
   for (const r of work) {
     const last = mergedList[mergedList.length - 1];
-    if (
-      last &&
-      last.chunkIndex !== undefined &&
-      last.chunkIndex >= 0 &&
-      r.chunkIndex === last.chunkIndex + 1
-    ) {
-      const mergedContent = `${last.content}\n\n${r.content}`;
-      if (estimateTokens(mergedContent) <= maxMergeLength) {
-        last.content = mergedContent;
-        last.chunkIndex = -1; // 已合并
-        last.sectionPath = last.sectionPath ?? r.sectionPath; // 保留引用
-        stats.merged++;
-        continue;
+    if (last && last.docId === r.docId && last.chunkIndex !== undefined && last.chunkIndex >= 0) {
+      const isSameParent = Boolean(last.parentId && r.parentId && last.parentId === r.parentId);
+      const isSameSection = Boolean(
+        (last.sectionId && r.sectionId && last.sectionId === r.sectionId) ||
+        (last.sectionPath?.length && r.sectionPath?.length && last.sectionPath.join('>') === r.sectionPath.join('>')),
+      );
+      const isAdjacent = r.chunkIndex === last.chunkIndex + 1;
+
+      // 只要满足 Parent 同属、Section 同属或物理相邻任一条件，且属于同一上下文主题
+      if (isSameParent || (isSameSection && (isAdjacent || Math.abs(r.chunkIndex - last.chunkIndex) <= 2)) || isAdjacent) {
+        const mergedContent = `${last.content}\n\n${r.content}`;
+        const mergedRawContent = `${last.rawContent ?? last.content}\n\n${r.rawContent ?? r.content}`;
+
+        if (estimateTokens(mergedContent) <= maxMergeLength) {
+          last.content = mergedContent;
+          last.rawContent = mergedRawContent;
+          last.chunkIndex = -1; // 已合并
+          last.sectionPath = last.sectionPath ?? r.sectionPath;
+          last.score = Math.max(last.score, r.score);
+          stats.merged++;
+          continue;
+        }
       }
     }
     mergedList.push({ ...r });

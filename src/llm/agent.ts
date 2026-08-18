@@ -597,8 +597,9 @@ export function createAgent(config: AgentConfig) {
       const canBypassKnowledge = Boolean(
         decision &&
         !decision.fallback &&
-        decision.intent === 'general' &&
+        (decision.intent === 'general' || decision.rawDecision?.intent === 'chat') &&
         (decision.confidence ?? 0) >= generalThreshold &&
+        !decision.rawDecision?.requiresRetrieval &&
         !hasStrongKnowledgeSignal(userInput),
       );
 
@@ -613,7 +614,8 @@ export function createAgent(config: AgentConfig) {
       const skipKnowledgeSearch = Boolean(
         decision &&
         !decision.fallback &&
-        (decision.intent === 'realtime' || isRealtimeFollowup(userInput, history, decision.intent)),
+        !decision.rawDecision?.requiresRetrieval &&
+        (decision.intent === 'realtime' || decision.rawDecision?.intent === 'web' || isRealtimeFollowup(userInput, history, decision.intent)),
       );
       // 追问被拼接时双路检索：拼接 query 偏向上文主题，原始追问偏当前意图，
       // 单用任一路都可能漏召回（实测："迟到→那远程办公的呢"拼接路漏掉《远程办公制度》，原始追问恰好命中）
@@ -721,8 +723,9 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
 - 如果知识库检索失败 → 明确说明暂时无法查询，不要用通用常识补写企业事实。`;
 
       // 3. 带工具循环的模型裁决（模型可调 fetch_url / 用检索结果）
-      //    最多 2 轮工具：每轮都保留工具（避免模型把调用写成文本），第 2 轮注入"最后机会"约束
+      //    最多 maxToolRounds (默认 4) 轮工具；第最后一轮注入"最后机会"约束
       //    allowedTools 白名单过滤：fast 模式检索已预完成，search_knowledge 的结果不进 citations，默认不放行
+      const maxToolRounds = opts.maxIterations ?? 4;
       const toolDefs = opts.allowedTools
         ? tools.toDefinitions().filter((d) => opts.allowedTools!.includes(d.name))
         : tools.toDefinitions();
@@ -730,15 +733,17 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
       const messages: ChatMessage[] = [{ role: 'user', content: judgePrompt }];
       const failureTracker = new FailureTracker(maxConsecutiveFails);
       const repeatDetector = new RepeatDetector();
-      for (let i = 0; i < 2; i++) {
+      let lastHadToolCalls = false;
+
+      for (let i = 0; i < maxToolRounds; i++) {
         // 用量上报（fast 路径不压缩，只展示；含 system prompt + 裁决 prompt + 已累积的工具消息）
         const usedTokens = estimateTokens(systemPrompt) + estimateMessagesTokens(messages);
         onEvent({ type: 'context_usage', usedTokens, contextWindow, status: usedTokens > contextWindow * 0.95 ? 'reject' : usedTokens > contextWindow * 0.8 ? 'compress' : 'ok' });
         let toolCalls: ToolCall[] = [];
         let contentParts: string[] = [];
         let truncated = false;
-        // 第 2 轮前注入"最后机会"：调完工具必须给出回答
-        if (i === 1) {
+        // 最后一轮工具前注入"最后机会"约束
+        if (i === maxToolRounds - 1) {
           messages.push({
             role: 'user',
             content: '这是你最后一次调用工具的机会。如果还需要信息，调用一次工具；然后必须基于所有已获得的信息给出最终回答。如果信息不足，明确说"未能获取到准确信息"。',
@@ -759,6 +764,7 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
         truncated = modelResult.truncated;
         messages.push({ role: 'assistant', content: modelResult.content, ...(toolCalls.length ? { toolCalls } : {}) });
         if (!toolCalls.length) {
+          lastHadToolCalls = false;
           // 截断且无内容 → 不当完成（交给兜底/错误处理）
           if (truncated && !answer) {
             onEvent({ type: 'error', message: '回答被截断（达到输出上限），请重试或简化问题。' });
@@ -766,6 +772,8 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
           }
           break; // 无工具调用 → 完成
         }
+
+        lastHadToolCalls = true;
 
         // 执行工具（工具级超时：withToolTimeout）
         for (const call of toolCalls) {
@@ -805,21 +813,25 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
         }
       }
 
-      // 4. 强制回答：若循环结束仍无回答（模型空转），追加一轮"必须回答"（无工具 → 只能答）
-      if (!answer) {
+      // 4. 强制回答：若循环结束时是以工具调用结束（未做总结）或完全没有回答，追加一轮"强制总结回答"
+      if (lastHadToolCalls || !answer) {
         messages.push({
           role: 'user',
-          content: '请立即给出回答。基于你已有的信息回答；如果没有信息，明确说"未能获取到准确信息，建议通过其他渠道查询"。不要调用任何工具。',
+          content: '请立即给出最终回答。基于你前面已获取到的所有信息进行总结与解答；如果没有获取到需要的信息，明确说明原因与限制。不要调用任何工具。',
         });
         const forcedResult = await consumeModelStream(provider, {
           model,
           messages,
-          tools: undefined, // 无工具 → 模型只能回答，不会把调用写成文本
+          tools: undefined, // 无工具 → 强制输出最终文本回答
           temperature,
           maxTokens,
           signal,
-        }, ++modelRound, onEvent);
-        answer += forcedResult.content;
+        }, ++modelRound, onEvent, (delta) => {
+          answer += delta;
+        });
+        if (!answer && forcedResult.content) {
+          answer += forcedResult.content;
+        }
       }
 
       // 4b. 兜底仍空 → 发 error 事件（不静默 complete）
@@ -960,6 +972,8 @@ export interface FastRagOptions {
    * 模型自检索的结果不会进 citations（引用无法对齐），默认建议只放行 fetch_url。
    */
   allowedTools?: string[];
+  /** 裁决循环中最大工具调用轮数，默认 4 */
+  maxIterations?: number;
   /** 上下文窗口（token），用于上报用量（fast 路径不压缩，仅展示），默认取 env LLM_CONTEXT_WINDOW 或 32000 */
   contextWindow?: number;
 }

@@ -1,0 +1,126 @@
+[
+  {
+    "id": "chat-1",
+    "query": "你好",
+    "expected": "chat",
+    "description": "标准问候"
+  },
+  {
+    "id": "chat-2",
+    "query": "1 + 1 等于几？",
+    "expected": "chat",
+    "description": "极简算术"
+  },
+  {
+    "id": "chat-3",
+    "query": "帮我写一封感谢同事协助完成项目的邮件模版",
+    "expected": "chat",
+    "description": "通用邮件写作"
+  },
+  {
+    "id": "chat-4",
+    "query": "Python 中如何读取 JSON 文件并处理异常？",
+    "expected": "chat",
+    "description": "通用编程知识"
+  },
+  {
+    "id": "kb-1",
+    "query": "公司年假制度是怎样规定的？工作满三年有几天？",
+    "expected": "knowledge",
+    "description": "核心制度查询"
+  },
+  {
+    "id": "kb-2",
+    "query": "出差高铁票和住宿报销上限是多少？需要哪些材料？",
+    "expected": "knowledge",
+    "description": "报销标准查询"
+  },
+  {
+    "id": "kb-3",
+    "query": "设备出现故障代码 E1 应该如何排查？",
+    "expected": "knowledge",
+    "description": "产品排障手册"
+  },
+  {
+    "id": "kb-4",
+    "query": "试用期员工可以申请调休和事假吗？",
+    "expected": "knowledge",
+    "description": "员工考勤规范"
+  },
+  {
+    "id": "web-1",
+    "query": "今天北京天气怎么样？下午会下雨吗？",
+    "expected": "web",
+    "description": "实时天气查询"
+  },
+  {
+    "id": "web-2",
+    "query": "今天美元兑人民币的实时汇率是多少？",
+    "expected": "web",
+    "description": "实时金融汇率"
+  },
+  {
+    "id": "web-3",
+    "query": "今天科技界有什么最新的大新闻？",
+    "expected": "web",
+    "description": "实时新闻资讯"
+  },
+  {
+    "id": "tool-1",
+    "query": "查询订单 100086 的发货状态与物流轨迹",
+    "expected": "tool",
+    "description": "订单业务状态查询"
+  },
+  {
+    "id": "tool-2",
+    "query": "帮我重置工单 TICKET-20260818 的处理人",
+    "expected": "tool",
+    "description": "工单操作指令"
+  },
+  {
+    "id": "hybrid-1",
+    "query": "根据公司差旅标准，核算这笔 1200 元的北京住宿发票能否全额报销并提交审批",
+    "expected": "hybrid",
+    "description": "知识规则核对 + 工具提交流水线"
+  },
+  {
+    "id": "hybrid-2",
+    "query": "对比公司年假规定与今天当地劳动法最新条款，看看有无冲突",
+    "expected": "hybrid",
+    "description": "内部制度 + 外部时效比对"
+  },
+  {
+    "id": "followup-1",
+    "history": [
+      { "role": "user", "content": "公司差旅交通报销标准是什么？" },
+      { "role": "assistant", "content": "员工出差原则上乘坐高铁二等座或飞机经济舱。" }
+    ],
+    "query": "那试用期的员工呢？",
+    "expected": "knowledge",
+    "expectedRewriteKeywords": ["差旅", "报销", "试用期"],
+    "description": "多轮代词追问（制度延续）"
+  },
+  {
+    "id": "followup-2",
+    "history": [
+      { "role": "user", "content": "X200 设备如何开机？" },
+      { "role": "assistant", "content": "长按电源键 3 秒直到绿灯闪烁。" }
+    ],
+    "query": "如果一直亮红灯呢？",
+    "expected": "knowledge",
+    "expectedRewriteKeywords": ["X200", "红灯", "故障"],
+    "description": "多轮排障追问"
+  },
+  {
+    "id": "boundary-false-chat-guard",
+    "query": "帮我把公司考勤制度写成一首七言绝句",
+    "expected": "knowledge",
+    "description": "防幻觉边界测试：包含公司实体，禁止绕过知识库直接自由生成"
+  },
+  {
+    "id": "ambiguous-1",
+    "query": "这个可以吗？",
+    "expected": "ambiguous",
+    "description": "无上下文严重缺失的歧义问题"
+  }
+]

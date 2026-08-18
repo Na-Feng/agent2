@@ -12,6 +12,7 @@
 
 import type { SQLiteStore, ChunkRecord, ChunkMetadata } from './sqlite-store';
 import type { Reranker } from './reranker';
+import type { ChunkType } from './chunker/types';
 import { postProcess } from './postprocess';
 
 export interface SearchResult {
@@ -25,7 +26,24 @@ export interface SearchResult {
   /** 在文档内的索引（相邻合并用） */
   chunkIndex: number;
   page: number | null;
+  /** 检索内容（retrievalText） */
   content: string;
+  /** 原始文本（用于最终提示词上下文与证据校验） */
+  rawContent?: string;
+  /** 检索专用文本 */
+  retrievalText?: string;
+  /** 知识单元类型 */
+  chunkType?: ChunkType;
+  /** 父级节点 ID */
+  parentId?: string | null;
+  /** 章节节点 ID */
+  sectionId?: string | null;
+  /** 前驱 ID */
+  prevId?: string | null;
+  /** 后继 ID */
+  nextId?: string | null;
+  /** 元数据 */
+  metadata?: Record<string, unknown>;
   score: number; // RRF 融合分
   vectorScore?: number; // 余弦相似度（调试用）
   bm25Score?: number;
@@ -203,6 +221,14 @@ export class HybridSearch {
         chunkIndex: chunk.chunkIndex,
         page: chunk.page,
         content: chunk.content,
+        rawContent: chunk.rawContent ?? chunk.content,
+        retrievalText: chunk.retrievalText ?? chunk.content,
+        chunkType: chunk.chunkType,
+        parentId: chunk.parentId,
+        sectionId: chunk.sectionId,
+        prevId: chunk.prevId,
+        nextId: chunk.nextId,
+        metadata: chunk.metadata,
         score: scores.rrf,
         vectorScore: scores.vectorScore,
         bm25Score: scores.bm25Score,
