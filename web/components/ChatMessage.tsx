@@ -85,7 +85,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-/** 流式 Markdown 渲染 */
+/** 流式 Markdown 渲染 — ChatGPT 同款：空状态三点呼吸 + 有内容时细竖线闪烁 */
 function StreamText({ text, streaming }: { text: string; streaming?: boolean }) {
   return (
     <div className="markdown-body">
@@ -127,19 +127,29 @@ function StreamText({ text, streaming }: { text: string; streaming?: boolean }) 
       >
         {text}
       </ReactMarkdown>
-      {streaming && (
+      {/* 流式光标：无内容时展示三点呼吸（等待首字），有内容时展示细竖线闪烁 */}
+      {streaming && !text && (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 0' }} aria-label="正在生成">
+          <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#09090b', animation: 'typingBounce 1.2s ease-in-out infinite' }} />
+          <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#09090b', animation: 'typingBounce 1.2s ease-in-out 0.2s infinite' }} />
+          <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#09090b', animation: 'typingBounce 1.2s ease-in-out 0.4s infinite' }} />
+        </span>
+      )}
+      {streaming && !!text && (
         <span
           style={{
             display: 'inline-block',
-            width: 7,
-            height: 14,
-            marginLeft: 4,
+            width: 2,
+            height: '1.05em',
+            marginLeft: 2,
             backgroundColor: '#09090b',
-            verticalAlign: 'middle',
-            animation: 'cursorBlink 0.9s infinite',
+            verticalAlign: 'text-bottom',
+            borderRadius: 1,
+            animation: 'cursorBlink 1s step-end infinite',
           }}
         />
       )}
+      <style>{`@keyframes cursorBlink{0%,50%{opacity:1}51%,100%{opacity:0}}@keyframes typingBounce{0%,80%,100%{transform:scale(0.7);opacity:0.5}40%{transform:scale(1);opacity:1}}`}</style>
     </div>
   );
 }
