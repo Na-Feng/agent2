@@ -353,7 +353,7 @@ export default function DocsPage() {
           style={{ marginBottom: 20, borderRadius: 6, border: '1px solid #e4e4e7' }}
           styles={{ body: { padding: 18 } }}
         >
-          <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Space orientation="vertical" style={{ width: '100%' }} size="middle">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <span style={{ fontSize: 13, fontWeight: 500, color: '#27272a' }}>目标分类：</span>
               <Select

@@ -163,7 +163,7 @@ export default function DashboardPage() {
           textStyle: { color: '#ffffff', fontSize: 12 },
         },
         legend: {
-          data: ['查询次数', 'CTR@10 (%)', '平均耗时 (ms)'],
+          data: ['查询次数', 'CTR@10 (%)', '平均耗时 (s)'],
           top: 0,
           textStyle: { color: '#52525b', fontSize: 12 },
         },
@@ -189,9 +189,17 @@ export default function DashboardPage() {
           },
           {
             type: 'value',
-            name: 'CTR(%) / 耗时(ms)',
+            name: 'CTR(%) / 耗时(s)',
             min: 0,
-            axisLabel: { color: '#71717a' },
+            max: 100,
+            axisLabel: { color: '#71717a', formatter: '{value}%' },
+            splitLine: { show: false },
+          },
+          {
+            type: 'value',
+            name: '耗时(s)',
+            min: 0,
+            axisLabel: { color: '#a1a1aa', formatter: '{value}s' },
             splitLine: { show: false },
           },
         ],
@@ -216,13 +224,13 @@ export default function DashboardPage() {
             data: trend.map((t) => Math.round(t.ctr * 100)),
           },
           {
-            name: '平均耗时 (ms)',
+            name: '平均耗时 (s)',
             type: 'line',
-            yAxisIndex: 1,
+            yAxisIndex: 2,
             smooth: true,
             itemStyle: { color: '#a1a1aa' },
             lineStyle: { width: 2, type: 'dashed' },
-            data: trend.map((t) => t.avgTookMs),
+            data: trend.map((t) => +(t.avgTookMs / 1000).toFixed(1)),
           },
         ],
       }
@@ -311,8 +319,16 @@ export default function DashboardPage() {
             <Card style={{ borderRadius: 6, border: '1px solid #e4e4e7' }} styles={{ body: { padding: 14 } }}>
               <Statistic
                 title={<span style={{ fontSize: 12, color: '#71717a' }}>平均耗时</span>}
-                value={metrics ? Math.round(metrics.avg_took_ms) : 0}
-                suffix="ms"
+                value={
+                  metrics
+                    ? metrics.avg_took_ms >= 1000
+                      ? +(metrics.avg_took_ms / 1000).toFixed(1)
+                      : Math.round(metrics.avg_took_ms)
+                    : 0
+                }
+                suffix={metrics && metrics.avg_took_ms >= 1000 ? 's' : 'ms'}
+                groupSeparator=""
+                precision={metrics && metrics.avg_took_ms >= 1000 ? 1 : 0}
                 styles={{ content: { color: '#09090b', fontWeight: 600 } }}
                 prefix={<ClockCircleOutlined style={{ color: '#09090b', marginRight: 4 }} />}
               />

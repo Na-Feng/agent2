@@ -95,7 +95,11 @@ export default function ChatPage() {
         if (data.error) throw new Error(data.error);
 
         const newItems = data.sessions ?? [];
-        setSessions((prev) => (reset ? newItems : [...prev, ...newItems]));
+        setSessions((prev) => {
+          if (reset) return newItems;
+          const existingIds = new Set(prev.map((s) => s.id));
+          return [...prev, ...newItems.filter((n) => !existingIds.has(n.id))];
+        });
         setHasMoreSessions(Boolean(data.hasMore));
       } catch {
         /* 忽略初次加载异常 */

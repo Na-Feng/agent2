@@ -122,7 +122,13 @@ function getAgent() {
 }
 
 export async function POST(req: NextRequest) {
-  const { question, mode, sessionId } = (await req.json()) as { question?: string; mode?: 'fast' | 'deep'; sessionId?: string };
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return Response.json({ error: '请求体必须是合法的 JSON' }, { status: 400 });
+  }
+  const { question, mode, sessionId } = body as { question?: string; mode?: 'fast' | 'deep'; sessionId?: string };
   if (!question?.trim()) {
     return Response.json({ error: 'question 必填' }, { status: 400 });
   }
