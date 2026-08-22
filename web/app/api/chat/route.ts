@@ -117,7 +117,10 @@ function getAgent() {
     compactionEngine,
     evidenceValidator: new EvidenceValidator(createSiliconFlowReranker({ apiKey: process.env.SILICONFLOW_API_KEY ?? '' })),
     logFilePath: path.join(process.cwd(), '..', 'rag_eval', 'logs', 'queries.ndjson'),
-  });
+    // 一期 harness 对齐：有界并发 + exclusive 屏障（默认全 parallel，可通过 env 定制）
+    maxParallelToolCalls: Number(process.env.AGENT_MAX_PARALLEL_TOOL_CALLS ?? 8),
+    toolExecutionMode: process.env.AGENT_TOOL_MODES ? (() => { try { return JSON.parse(process.env.AGENT_TOOL_MODES); } catch { return undefined; } })() : undefined,
+  } as any);
   return agent;
 }
 

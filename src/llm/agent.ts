@@ -24,6 +24,10 @@ import { withToolTimeout, RepeatDetector } from './guard';
 import { estimateTokens } from '../search/tokens';
 import { estimateMessagesTokens } from './compaction';
 import { hasStrongKnowledgeSignal } from './intent-signals';
+import { scheduleToolCalls, parseToolArguments } from './tool-scheduler';
+import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from '../tools/execution-mode';
+import { assertLoopRequest } from './invariant';
+import { defaultRequestErrorPolicy, type RequestErrorPolicy } from './request-error-policy';
 
 export interface AgentConfig {
   provider: ChatProvider;
@@ -43,6 +47,12 @@ export interface AgentConfig {
   toolTimeoutMs?: number;
   /** 工具连续失败止损阈值（可选，默认 3） */
   maxConsecutiveFails?: number;
+  /** 单步最大并行工具数（默认 8，对齐 harness 10 的保守值） */
+  maxParallelToolCalls?: number;
+  /** 按工具名配置执行模式：parallel | exclusive（独占屏障） */
+  toolExecutionMode?: Record<string, 'parallel' | 'exclusive'>;
+  /** 请求错误重试策略（默认 defaultRequestErrorPolicy：429/5xx 重试一次） */
+  requestErrorPolicy?: RequestErrorPolicy;
 }
 
 /** 一次已执行的工具调用（审计用） */
@@ -237,6 +247,9 @@ export function createAgent(config: AgentConfig) {
     timeoutMs = 60_000,
     toolTimeoutMs = 15_000,
     maxConsecutiveFails = 3,
+    maxParallelToolCalls = DEFAULT_MAX_PARALLEL_TOOL_CALLS,
+    toolExecutionMode,
+    requestErrorPolicy = defaultRequestErrorPolicy,
   } = config;
 
   async function run(userInput: string, signal?: AbortSignal): Promise<AgentRunResult> {
@@ -331,10 +344,13 @@ export function createAgent(config: AgentConfig) {
           }
         }
 
-        // 1. 调模型（流式）
+        // 1. 调模型（流式）— 含不变式校验 + 可重试错误策略（对标 harness agent/request-error）
         let toolCalls: ToolCall[] = [];
         let contentParts: string[] = [];
-        let truncated = false; // finish_reason=length 截断标记
+        let truncated = false;
+        let retryBudget = 1; // 每轮最多重试一次，避免无限重试
+        // 不变式：开发态强校验，生产态 warn
+        assertLoopRequest({ sessionId: queryId, model, messagesLength: messages.length, toolsLength: tools.toDefinitions().length });
         try {
           const modelResult = await consumeModelStream(provider, {
             model,
@@ -348,7 +364,7 @@ export function createAgent(config: AgentConfig) {
           truncated = modelResult.truncated;
         } catch (err) {
           if (signal?.aborted) return;
-          // 溢出恢复
+          // 溢出恢复（优先于重试）
           if (compactionEngine && (err as { code?: string }).code === 'CONTEXT_WINDOW_EXCEEDED' && !compressed) {
             const compResult = await compactionEngine.forceCompress(messages, signal);
             if (compResult.compacted) {
@@ -365,6 +381,23 @@ export function createAgent(config: AgentConfig) {
               });
               continue;
             }
+          }
+          // 可重试错误：429/5xx/NETWORK 等（通过 requestErrorPolicy waterfall 决策）
+          const failureCode = (err as { code?: string }).code ?? 'UNKNOWN';
+          const failureStatus = (err as { status?: number | null }).status ?? null;
+          const retryAction = await requestErrorPolicy({
+            turn: iteration + 1,
+            step: modelRound,
+            failure: { code: failureCode, message: err instanceof Error ? err.message : String(err), status: failureStatus },
+            remainingRetries: retryBudget,
+          });
+          if (retryAction?.kind === 'retry' && retryBudget > 0) {
+            retryBudget--;
+            const delayMs = retryAction.delayMs ?? 500;
+            await new Promise((r) => setTimeout(r, delayMs));
+            // 重试本轮（不消耗 iteration）
+            iteration--;
+            continue;
           }
           // 流中断且已有部分输出 → 保留已输出 + 发 interrupted 错误（前端显示"回答被中断"）
           if (contentParts.length > 0) {
@@ -392,31 +425,33 @@ export function createAgent(config: AgentConfig) {
           break;
         }
 
-        // 3. 执行工具调用（并行），emit tool_start/tool_end
-        //    工具级超时：withToolTimeout（默认 15s），超时返回 TOOL_TIMEOUT 错误
-        const results = await Promise.all(
-          toolCalls.map(async (call): Promise<{ call: ToolCall; content: string; ok: boolean; elapsedMs: number }> => {
-            onEvent({ type: 'tool_start', name: call.name, arguments: call.arguments, callId: call.id });
-            const started = Date.now();
-            try {
-              const tool = tools.get(call.name);
-              const args = JSON.parse(call.arguments || '{}');
-              const timed = await withToolTimeout(() => tool.execute(args, signal), toolTimeoutMs, signal);
-              if (timed.timedOut) {
-                const content = JSON.stringify({ error: `工具 ${call.name} 执行超时（${toolTimeoutMs}ms）`, code: 'TOOL_TIMEOUT' });
-                onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: false, callId: call.id, elapsedMs: Date.now() - started });
-                return { call, content, ok: false, elapsedMs: Date.now() - started };
-              }
-              const content = JSON.stringify(timed.result);
-              onEvent({ type: 'tool_end', name: call.name, result: content, ok: true, callId: call.id, elapsedMs: Date.now() - started });
-              return { call, content, ok: true, elapsedMs: Date.now() - started };
-            } catch (err) {
-              const message = err instanceof Error ? err.message : String(err);
-              onEvent({ type: 'tool_end', name: call.name, result: message, ok: false, callId: call.id, elapsedMs: Date.now() - started });
-              return { call, content: JSON.stringify({ error: message }), ok: false, elapsedMs: Date.now() - started };
+        // 3. 执行工具调用（有界并发 + exclusive 屏障 + 有序提交，对标 harness tool-calls.ts）
+        //    调度器保证：dispatch 可重叠，但结果回填严格按模型顺序
+        const results = await scheduleToolCalls(tools, toolCalls, async (call) => {
+          onEvent({ type: 'tool_start', name: call.name, arguments: call.arguments, callId: call.id });
+          const started = Date.now();
+          try {
+            const tool = tools.get(call.name);
+            const rawArgs = parseToolArguments(call.arguments);
+            if (typeof rawArgs === 'string') {
+              throw new Error(`工具参数不是合法 JSON: ${String(rawArgs).slice(0, 120)}`);
             }
-          }),
-        );
+            const args = rawArgs as Record<string, unknown>;
+            const timed = await withToolTimeout(() => tool.execute(args, signal), toolTimeoutMs, signal);
+            if (timed.timedOut) {
+              const content = JSON.stringify({ error: `工具 ${call.name} 执行超时（${toolTimeoutMs}ms）`, code: 'TOOL_TIMEOUT' });
+              onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: false, callId: call.id, elapsedMs: Date.now() - started });
+              return { call, content, ok: false, elapsedMs: Date.now() - started };
+            }
+            const content = JSON.stringify(timed.result);
+            onEvent({ type: 'tool_end', name: call.name, result: content, ok: true, callId: call.id, elapsedMs: Date.now() - started });
+            return { call, content, ok: true, elapsedMs: Date.now() - started };
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            onEvent({ type: 'tool_end', name: call.name, result: message, ok: false, callId: call.id, elapsedMs: Date.now() - started });
+            return { call, content: JSON.stringify({ error: message }), ok: false, elapsedMs: Date.now() - started };
+          }
+        }, { maxParallelToolCalls, toolExecutionMode });
         if (signal?.aborted) return;
 
         for (const r of results) {
@@ -749,6 +784,7 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
             content: '这是你最后一次调用工具的机会。如果还需要信息，调用一次工具；然后必须基于所有已获得的信息给出最终回答。如果信息不足，明确说"未能获取到准确信息"。',
           });
         }
+        assertLoopRequest({ model, messagesLength: messages.length, toolsLength: toolDefs.length });
         const modelResult = await consumeModelStream(provider, {
           model,
           messages,
@@ -775,41 +811,36 @@ ${historyText ? `【对话历史】\n${historyText}\n\n` : ''}${routeText}\n${st
 
         lastHadToolCalls = true;
 
-        // 执行工具（工具级超时：withToolTimeout）
-        for (const call of toolCalls) {
+        // 执行工具（有界并发 + 有序提交，对齐 runStreamInner）
+        const batchResults = await scheduleToolCalls(tools, toolCalls, async (call) => {
           onEvent({ type: 'tool_start', name: call.name, arguments: call.arguments, callId: call.id });
           const startedAt = Date.now();
-          // 重复调用检测（无论成败都记，post-execute）
           const reminder = repeatDetector.record(call);
-          if (reminder) {
-            messages.push({ role: 'user', content: reminder });
-          }
+          if (reminder) messages.push({ role: 'user', content: reminder });
           try {
             const tool = tools.get(call.name);
-            const args = JSON.parse(call.arguments || '{}');
+            const rawArgs = parseToolArguments(call.arguments);
+            if (typeof rawArgs === 'string') throw new Error(`工具参数不是合法 JSON: ${String(rawArgs).slice(0, 120)}`);
+            const args = rawArgs as Record<string, unknown>;
             const timed = await withToolTimeout(() => tool.execute(args, signal), toolTimeoutMs, signal);
             if (timed.timedOut) {
               const content = JSON.stringify({ error: `工具 ${call.name} 执行超时（${toolTimeoutMs}ms）`, code: 'TOOL_TIMEOUT' });
               onEvent({ type: 'tool_end', name: call.name, result: content.slice(0, 500), ok: false, callId: call.id, elapsedMs: Date.now() - startedAt });
-              messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content });
-              if (failureTracker.record(false)) {
-                messages.push({ role: 'user', content: failureTracker.stopPrompt() });
-              }
-              continue;
+              return { call, content, ok: false, elapsedMs: Date.now() - startedAt };
             }
             const content = JSON.stringify(timed.result);
             onEvent({ type: 'tool_end', name: call.name, result: content, ok: true, callId: call.id, elapsedMs: Date.now() - startedAt });
-            messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content });
+            return { call, content, ok: true, elapsedMs: Date.now() - startedAt };
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             onEvent({ type: 'tool_end', name: call.name, result: message, ok: false, callId: call.id, elapsedMs: Date.now() - startedAt });
-            messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: JSON.stringify({ error: message }) });
-            // 失败止损：连续失败达到阈值 → 注入止损提示
-            if (failureTracker.record(false)) {
-              messages.push({ role: 'user', content: failureTracker.stopPrompt() });
-            }
-            if (signal?.aborted) return;
+            return { call, content: JSON.stringify({ error: message }), ok: false, elapsedMs: Date.now() - startedAt };
           }
+        }, { maxParallelToolCalls, toolExecutionMode });
+        for (const r of batchResults) {
+          messages.push({ role: 'tool', toolCallId: r.call.id, name: r.call.name, content: r.content });
+          if (failureTracker.record(r.ok)) messages.push({ role: 'user', content: failureTracker.stopPrompt() });
+          if (signal?.aborted) return;
         }
       }
 
