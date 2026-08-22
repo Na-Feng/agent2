@@ -40,6 +40,11 @@ export interface QueryLogEntry {
   /** 用户行为（两段式第二段写入） */
   clicked?: string | null; // 用户点击的引用标记，如 "[1]"
   feedback?: 'up' | 'down' | null;
+  /** 审计扩展（企业一期新增，向后兼容） */
+  session_id?: string;
+  client_ip?: string;
+  guard?: { verdict: 'pass' | 'flag' | 'block'; reason?: string; matched?: string };
+  redacted?: boolean;
 }
 
 export interface ModelRoundTiming {
@@ -105,6 +110,10 @@ export class QueryLogger {
       took_ms: entry.took_ms,
       ...(entry.timing ? { timing: entry.timing } : {}),
       ...(entry.error ? { error: entry.error } : {}),
+      ...(entry.session_id ? { session_id: entry.session_id } : {}),
+      ...(entry.client_ip ? { client_ip: entry.client_ip } : {}),
+      ...(entry.guard ? { guard: entry.guard } : {}),
+      ...(entry.redacted !== undefined ? { redacted: entry.redacted } : {}),
       clicked: null,
       feedback: null,
     };

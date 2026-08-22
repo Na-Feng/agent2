@@ -30,6 +30,10 @@ import { createSiliconFlowReranker } from '@backend/search/reranker';
 import { HybridSearch, type HybridSearchPrefetch } from '@backend/search/search';
 import { EvidenceValidator } from '@backend/validation/evidence';
 import { SessionStore } from '@backend/session/session-store';
+import { checkRateLimit, extractClientKey } from '@backend/guard/rate-limiter';
+import { checkInputGuard, GUARD_BLOCK_MESSAGE } from '@backend/guard/input-guard';
+import { redactForLog } from '@backend/guard/redactor';
+import { QueryLogger } from '@backend/logging/query-log';
 import type { ChatMessage } from '@backend/llm/types';
 
 export const runtime = 'nodejs';
@@ -136,6 +140,49 @@ export async function POST(req: NextRequest) {
     return Response.json({ error: 'question 必填' }, { status: 400 });
   }
 
+  // —— 企业一期：限流 + 输入风控（不消耗模型额度，命中直接 429/400 + 审计） ——
+  const clientKey = extractClientKey(req as unknown as { headers: { get(name: string): string | null } }, sessionId);
+  const rl = checkRateLimit(clientKey);
+  if (!rl.allowed) {
+    const retryAfterSec = Math.ceil((rl.retryAfterMs ?? 60_000) / 1000);
+    // 审计：限流命中也落一条 ndjson（便于告警/看板），query 已脱敏
+    try {
+      const auditLogger = new QueryLogger({ filePath: require('node:path').join(process.cwd(), '..', 'rag_eval', 'logs', 'queries.ndjson') });
+      await auditLogger.logQuery({
+        query: redactForLog(question.trim().slice(0, 200)),
+        retrieved: [],
+        citations: [],
+        verdicts: [],
+        took_ms: 0,
+        error: `RATE_LIMITED retryAfter=${retryAfterSec}s`,
+        session_id: sessionId,
+        client_ip: clientKey,
+        guard: { verdict: 'block', reason: 'rate_limited' },
+      } as any);
+    } catch {}
+    return new Response(JSON.stringify({ error: '请求过于频繁，请稍后再试', retryAfter: retryAfterSec }), {
+      status: 429,
+      headers: { 'Content-Type': 'application/json', 'Retry-After': String(retryAfterSec) },
+    });
+  }
+  const guardRes = checkInputGuard(question);
+  if (guardRes.verdict === 'block') {
+    try {
+      const auditLogger2 = new QueryLogger({ filePath: require('node:path').join(process.cwd(), '..', 'rag_eval', 'logs', 'queries.ndjson') });
+      await auditLogger2.logQuery({
+        query: redactForLog(question.trim().slice(0, 200)),
+        retrieved: [],
+        citations: [],
+        verdicts: [],
+        took_ms: 0,
+        error: `GUARD_BLOCKED reason=${guardRes.reason} matched=${guardRes.matched}`,
+        session_id: sessionId,
+        client_ip: clientKey,
+        guard: { verdict: 'block', reason: guardRes.reason, matched: guardRes.matched },
+      } as any);
+    } catch {}
+    return Response.json({ error: GUARD_BLOCK_MESSAGE, reason: guardRes.reason }, { status: 400 });
+  }
   const loggingAgent = getAgent();
   const { runWithLogStream, fastRagWithLog } = loggingAgent;
   const useFast = mode !== 'deep'; // 默认 fast（快）
